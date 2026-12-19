@@ -8,6 +8,10 @@ on:
         type: choice
         default: wn9_hiesp
         options: [wn9_hiesp, wn9_jarvis_tts, wn9_alexa]
+      animated_face:
+        description: "Show an animated face on the OLED"
+        type: boolean
+        default: true
       source_ref:
         description: "xiaozhi-esp32 branch or tag"
         default: main
@@ -96,6 +100,429 @@ jobs:
           print("Board added")
           PY
           python3 add_board.py
+
+      - name: Add animated face
+        if: ${{ inputs.animated_face }}
+        shell: bash
+        run: |
+          cat > add_face.py <<'PY'
+          from pathlib import Path
+
+          FACE_H = r'''#pragma once
+
+          #include <lvgl.h>
+          #include <stdint.h>
+
+          enum class FaceState { Idle, Listening, Speaking };
+
+          // The order must match the table in face_engine.cc
+          enum class FaceEmotion { Neutral, Happy, Love, Surprised, Sad, Angry, Sleepy, Thinking, Wink };
+
+          class FaceEngine {
+          public:
+              void Init(lv_obj_t* parent);
+              void SetState(FaceState state);
+              void SetEmotion(const char* name);
+              void Update();
+
+          private:
+              lv_obj_t* container_ = nullptr;
+              lv_obj_t* left_eye_ = nullptr;
+              lv_obj_t* right_eye_ = nullptr;
+              lv_obj_t* mouth_ = nullptr;
+
+              FaceState state_ = FaceState::Idle;
+              FaceEmotion emotion_ = FaceEmotion::Neutral;
+              uint32_t last_activity_ = 0;
+
+              int move_x_ = 0;
+              int move_y_ = 0;
+              int blink_phase_ = 0;
+
+              uint32_t speak_last_update_ = 0;
+              int speak_mouth_target_ = 4;
+              int speak_mouth_current_ = 4;
+          };
+          '''
+
+          # Face engine based on the MIT-licensed work of TechTalkies, extended with emotions,
+          # a sleepy look after a minute of rest, and sizes tuned for a 128x48 area.
+          FACE_CC = r'''#include "face_engine.h"
+          #include <stdlib.h>
+          #include <string.h>
+
+          #include <esp_log.h>
+
+          #define TAG "Face Engine"
+
+          #define EYE_X 30            // distance of each eye from the centre line
+          #define EYE_X_TALK 35       // wider spacing while listening / speaking
+          #define SLEEP_AFTER_MS 60000
+
+          namespace {
+
+          static inline int Min(int a, int b) { return a < b ? a : b; }
+          static inline int Max(int a, int b) { return a > b ? a : b; }
+
+          // Sizes are chosen so that everything stays inside the 128 x 48 face area:
+          // eyes end above y=34 and the mouth starts below y=36 (the area centre is y=24).
+          struct Look {
+              int lw, lh, rw, rh;   // left / right eye width and height
+              int eye_r;            // eye corner radius
+              int eye_dy;           // eye vertical offset from the centre
+              int mw, mh, m_dx, m_dy, m_r;  // mouth
+          };
+
+          const Look kLooks[] = {
+              /* Neutral   */ {19, 30, 19, 30, 2, -5, 20, 7, 0, 17, 4},
+              /* Happy     */ {24, 12, 24, 12, 6, -3, 28, 8, 0, 17, 4},
+              /* Love      */ {16, 16, 16, 16, 8, -4, 10, 9, 0, 17, 5},
+              /* Surprised */ {24, 24, 24, 24, 12, -6, 10, 10, 0, 17, 5},
+              /* Sad       */ {14, 22, 14, 22, 4, -2, 14, 3, 0, 18, 2},
+              /* Angry     */ {24, 12, 24, 12, 1, -6, 22, 3, 0, 18, 1},
+              /* Sleepy    */ {22, 5, 22, 5, 2, -3, 8, 3, 0, 17, 2},
+              /* Thinking  */ {16, 22, 19, 30, 2, -5, 8, 5, 10, 17, 3},
+              /* Wink      */ {19, 30, 22, 4, 2, -5, 24, 8, 0, 17, 4},
+          };
+
+          void PlaceEye(lv_obj_t* eye, int w, int h, int r, int x, int y) {
+              lv_obj_set_size(eye, Max(w, 1), Max(h, 1));
+              lv_obj_set_style_radius(eye, r, 0);
+              lv_obj_align(eye, LV_ALIGN_CENTER, x, y);
+          }
+
+          void PlaceMouth(lv_obj_t* mouth, int w, int h, int r, int x, int y) {
+              lv_obj_set_size(mouth, Max(w, 1), Max(h, 1));
+              lv_obj_set_style_radius(mouth, r, 0);
+              lv_obj_align(mouth, LV_ALIGN_CENTER, x, y);
+          }
+
+          #define IS(x) (strcmp(name, x) == 0)
+
+          FaceEmotion MapEmotion(const char* name) {
+              if (name == nullptr) return FaceEmotion::Neutral;
+              if (IS("happy") || IS("laughing") || IS("funny") || IS("relaxed") || IS("delicious") ||
+                  IS("confident") || IS("cool") || IS("silly"))
+                  return FaceEmotion::Happy;
+              if (IS("loving") || IS("kissy")) return FaceEmotion::Love;
+              if (IS("surprised") || IS("shocked")) return FaceEmotion::Surprised;
+              if (IS("sad") || IS("crying") || IS("embarrassed")) return FaceEmotion::Sad;
+              if (IS("angry")) return FaceEmotion::Angry;
+              if (IS("sleepy")) return FaceEmotion::Sleepy;
+              if (IS("thinking") || IS("confused")) return FaceEmotion::Thinking;
+              if (IS("winking")) return FaceEmotion::Wink;
+              return FaceEmotion::Neutral;
+          }
+
+          }  // namespace
+
+          void FaceEngine::Init(lv_obj_t* parent) {
+              container_ = lv_obj_create(parent);
+              lv_obj_set_size(container_, LV_PCT(100), LV_PCT(100));
+              lv_obj_remove_flag(container_, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_set_scrollbar_mode(container_, LV_SCROLLBAR_MODE_OFF);
+              lv_obj_set_style_pad_all(container_, 0, 0);
+              lv_obj_set_style_radius(container_, 0, 0);
+              lv_obj_set_style_border_width(container_, 0, 0);
+              lv_obj_set_style_bg_opa(container_, LV_OPA_TRANSP, 0);
+
+              left_eye_ = lv_obj_create(container_);
+              right_eye_ = lv_obj_create(container_);
+              mouth_ = lv_obj_create(container_);
+
+              lv_obj_t* parts[] = {left_eye_, right_eye_, mouth_};
+              for (lv_obj_t* p : parts) {
+                  lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+                  lv_obj_set_style_bg_color(p, lv_color_white(), 0);
+                  lv_obj_set_style_border_width(p, 0, 0);
+                  lv_obj_set_style_pad_all(p, 0, 0);
+              }
+
+              last_activity_ = lv_tick_get();
+
+              lv_timer_create(
+                  [](lv_timer_t* t) {
+                      auto face = static_cast<FaceEngine*>(lv_timer_get_user_data(t));
+                      face->Update();
+                  },
+                  60, this);
+
+              Update();
+          }
+
+          void FaceEngine::SetState(FaceState state) {
+              if (state == state_) {
+                  return;
+              }
+              // A conversation always starts and ends with a plain face
+              if (state == FaceState::Listening || state == FaceState::Idle) {
+                  emotion_ = FaceEmotion::Neutral;
+              }
+              state_ = state;
+              last_activity_ = lv_tick_get();
+          }
+
+          void FaceEngine::SetEmotion(const char* name) {
+              emotion_ = MapEmotion(name);
+              last_activity_ = lv_tick_get();
+          }
+
+          void FaceEngine::Update() {
+              if (!container_)
+                  return;
+
+              uint32_t now = lv_tick_get();
+
+              // Blink: close the eyes in three quick steps
+              int cap = 1000;
+              if (blink_phase_ == 0 && rand() % 120 == 0) {
+                  blink_phase_ = 1;
+              }
+              switch (blink_phase_) {
+                  case 1:
+                      cap = 4;
+                      blink_phase_ = 2;
+                      break;
+                  case 2:
+                      cap = 1;
+                      blink_phase_ = 3;
+                      break;
+                  case 3:
+                      cap = 6;
+                      blink_phase_ = 0;
+                      break;
+                  default:
+                      break;
+              }
+
+              // Eyes drift a little now and then
+              if (rand() % 40 == 0) {
+                  move_x_ = (rand() % 5) - 2;
+                  move_y_ = (rand() % 3) - 1;
+              }
+
+              // After a minute of rest the face gets sleepy
+              FaceEmotion emo = emotion_;
+              if (state_ == FaceState::Idle && emo == FaceEmotion::Neutral &&
+                  now - last_activity_ > SLEEP_AFTER_MS) {
+                  emo = FaceEmotion::Sleepy;
+              }
+              const Look& l = kLooks[static_cast<int>(emo)];
+
+              switch (state_) {
+                  case FaceState::Idle:
+                      PlaceEye(left_eye_, l.lw, Min(l.lh, cap), l.eye_r, -EYE_X + move_x_,
+                               l.eye_dy + move_y_);
+                      PlaceEye(right_eye_, l.rw, Min(l.rh, cap), l.eye_r, EYE_X + move_x_,
+                               l.eye_dy + move_y_);
+                      PlaceMouth(mouth_, l.mw, l.mh, l.m_r, l.m_dx + move_x_, l.m_dy + move_y_);
+                      break;
+
+                  case FaceState::Listening: {
+                      // Attentive look: slightly uneven eyes and a tiny mouth
+                      int rh = Min(30, cap);
+                      int lh = Min(28, cap);
+                      PlaceEye(left_eye_, 18, lh, 2, -EYE_X_TALK, -4);
+                      PlaceEye(right_eye_, 19, rh, 2, EYE_X_TALK, -4);
+                      PlaceMouth(mouth_, 10, 2, 2, -4, 17);
+                      break;
+                  }
+
+                  case FaceState::Speaking: {
+                      PlaceEye(left_eye_, l.lw, Min(l.lh, cap), l.eye_r, -EYE_X_TALK, l.eye_dy);
+                      PlaceEye(right_eye_, l.rw, Min(l.rh, cap), l.eye_r, EYE_X_TALK, l.eye_dy);
+
+                      if (now - speak_last_update_ > (uint32_t)(90 + (rand() % 60))) {
+                          speak_last_update_ = now;
+                          int r = rand() % 100;
+                          if (r < 20)
+                              speak_mouth_target_ = 2;
+                          else if (r < 50)
+                              speak_mouth_target_ = 6;
+                          else if (r < 80)
+                              speak_mouth_target_ = 8;
+                          else
+                              speak_mouth_target_ = 10;
+                      }
+                      if (speak_mouth_current_ < speak_mouth_target_)
+                          speak_mouth_current_ += 2;
+                      else if (speak_mouth_current_ > speak_mouth_target_)
+                          speak_mouth_current_ -= 2;
+
+                      PlaceMouth(mouth_, Min(Max(l.mw, 15), 28), speak_mouth_current_, 8, 0, 17);
+                      break;
+                  }
+              }
+          }
+          '''
+
+          def read(p):
+              return Path(p).read_text(encoding="utf-8")
+
+          def write(p, s):
+              Path(p).write_text(s, encoding="utf-8")
+
+          def patch(text, old, new, label, count=1):
+              assert text.count(old) == count, f"upstream changed ({label}): found {text.count(old)}"
+              return text.replace(old, new, 1)
+
+          # 1) face engine sources
+          write("main/display/face_engine.h", FACE_H)
+          write("main/display/face_engine.cc", FACE_CC)
+
+          # 2) CMake source list
+          cm = read("main/CMakeLists.txt")
+          cm = patch(cm, '            "display/oled_display.cc"\n',
+                     '            "display/oled_display.cc"\n            "display/face_engine.cc"\n', "cmake")
+          write("main/CMakeLists.txt", cm)
+
+          # 3) header
+          h = read("main/display/oled_display.h")
+          h = patch(h, '#include "lvgl_display.h"\n', '#include "lvgl_display.h"\n#include "face_engine.h"\n', "h include")
+          h = patch(h, "    lv_obj_t* chat_message_label_ = nullptr;\n",
+                    "    lv_obj_t* chat_message_label_ = nullptr;\n    FaceEngine* face_engine_ = nullptr;\n", "h member")
+          h = patch(h, "    virtual void SetupUI() override;\n",
+                    "    virtual void SetupUI() override;\n    virtual void SetStatus(const char* status) override;\n", "h setstatus")
+          write("main/display/oled_display.h", h)
+
+          # 4) implementation
+          c = read("main/display/oled_display.cc")
+          c = patch(c, "#include <algorithm>\n#include <string>\n",
+                    "#include <algorithm>\n#include <cstring>\n#include <string>\n", "include")
+
+          c = patch(c, "OledDisplay::OledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,\n",
+          '''// Slowly scrolls long system messages (login code, Wi-Fi hints) up and down
+          static void ScrollYCb(void* obj, int32_t v) {
+              lv_obj_scroll_to_y(static_cast<lv_obj_t*>(obj), v, LV_ANIM_OFF);
+          }
+
+          OledDisplay::OledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
+          ''', "ctor anchor")
+
+          # only system messages (Wi-Fi, login code, errors) cover the face
+          c = patch(c, "    // Replace all newlines with spaces\n",
+          '''    // Face mode: only system messages (Wi-Fi, login code, errors) take over the screen
+              if (role == nullptr || content == nullptr || strcmp(role, "system") != 0) {
+                  return;
+              }
+
+              // Replace all newlines with spaces
+          ''', "chat filter")
+
+          c = patch(c, "        if (content == nullptr || content[0] == '\\0') {\n            lv_obj_add_flag(content_right_, LV_OBJ_FLAG_HIDDEN);\n",
+          "        if (content == nullptr || content[0] == '\\0') {\n            lv_anim_delete(content_right_, ScrollYCb);\n            lv_obj_add_flag(content_right_, LV_OBJ_FLAG_HIDDEN);\n", "hide")
+
+          c = patch(c, "            lv_obj_remove_flag(content_right_, LV_OBJ_FLAG_HIDDEN);\n        }\n    }\n}\n\nvoid OledDisplay::RemoveChatMessage",
+          '''            lv_obj_remove_flag(content_right_, LV_OBJ_FLAG_HIDDEN);
+
+                      // If the text is taller than the screen area, scroll it
+                      lv_anim_delete(content_right_, ScrollYCb);
+                      lv_obj_scroll_to_y(content_right_, 0, LV_ANIM_OFF);
+                      lv_obj_update_layout(content_right_);
+                      int32_t overflow = lv_obj_get_scroll_bottom(content_right_);
+                      if (overflow > 0) {
+                          lv_anim_t a;
+                          lv_anim_init(&a);
+                          lv_anim_set_var(&a, content_right_);
+                          lv_anim_set_exec_cb(&a, ScrollYCb);
+                          lv_anim_set_values(&a, 0, overflow);
+                          lv_anim_set_duration(&a, overflow * 90 + 1000);
+                          lv_anim_set_delay(&a, 1500);
+                          lv_anim_set_repeat_delay(&a, 1500);
+                          lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+                          lv_anim_start(&a);
+                      }
+                  }
+              }
+          }
+
+          void OledDisplay::RemoveChatMessage''', "show")
+
+          # status handler: keep the normal status text and drive the face
+          c = patch(c, "void OledDisplay::SetupUI_128x64() {\n",
+          '''void OledDisplay::SetStatus(const char* status) {
+              // Keep the normal status text (top bar), then drive the face
+              LvglDisplay::SetStatus(status);
+              if (face_engine_ == nullptr || status == nullptr) {
+                  return;
+              }
+
+              bool listening = strcmp(status, Lang::Strings::LISTENING) == 0;
+              bool speaking = strcmp(status, Lang::Strings::SPEAKING) == 0;
+
+              if (listening) {
+                  face_engine_->SetState(FaceState::Listening);
+              } else if (speaking) {
+                  face_engine_->SetState(FaceState::Speaking);
+              } else {
+                  face_engine_->SetState(FaceState::Idle);
+              }
+
+              // A conversation started: give the screen back to the face
+              if ((listening || speaking) && content_right_ != nullptr) {
+                  DisplayLockGuard lock(this);
+                  lv_anim_delete(content_right_, ScrollYCb);
+                  lv_obj_add_flag(content_right_, LV_OBJ_FLAG_HIDDEN);
+              }
+          }
+
+          void OledDisplay::SetupUI_128x64() {
+          ''', "setstatus")
+
+          # replace the content area of the 128x64 layout
+          start_fn = c.index("void OledDisplay::SetupUI_128x64() {")
+          s = c.index("    /* Content */\n", start_fn)
+          e = c.index("    low_battery_popup_ = lv_obj_create(screen);", s)
+          NEW = '''    /* Content: animated face, with a text overlay for system messages */
+              content_ = lv_obj_create(container_);
+              lv_obj_set_scrollbar_mode(content_, LV_SCROLLBAR_MODE_OFF);
+              lv_obj_remove_flag(content_, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_set_style_radius(content_, 0, 0);
+              lv_obj_set_style_pad_all(content_, 0, 0);
+              lv_obj_set_width(content_, LV_HOR_RES);
+              lv_obj_set_flex_grow(content_, 1);
+
+              face_engine_ = new FaceEngine();
+              face_engine_->Init(content_);
+
+              content_right_ = lv_obj_create(content_);
+              lv_obj_set_size(content_right_, LV_PCT(100), LV_PCT(100));
+              lv_obj_set_scrollbar_mode(content_right_, LV_SCROLLBAR_MODE_OFF);
+              lv_obj_set_scroll_dir(content_right_, LV_DIR_VER);
+              lv_obj_set_style_radius(content_right_, 0, 0);
+              lv_obj_set_style_pad_all(content_right_, 0, 0);
+              lv_obj_set_style_border_width(content_right_, 0, 0);
+              lv_obj_add_flag(content_right_, LV_OBJ_FLAG_HIDDEN);
+
+              chat_message_label_ = lv_label_create(content_right_);
+              lv_label_set_text(chat_message_label_, "");
+              lv_label_set_long_mode(chat_message_label_, LV_LABEL_LONG_WRAP);
+              lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_LEFT, 0);
+              lv_obj_set_width(chat_message_label_, LV_PCT(100));
+              (void)large_icon_font;
+
+          '''
+          c = c[:s] + NEW + c[e:]
+
+          # battery is not used on this board: hide its icon so the top bar stays clean
+          bat_old = "    battery_label_ = lv_label_create(right_icons);\n    lv_label_set_text(battery_label_, \"\");\n    lv_obj_set_style_text_font(battery_label_, icon_font, 0);\n"
+          fn = c.index("void OledDisplay::SetupUI_128x64() {")
+          bi = c.index(bat_old, fn)
+          c = c[:bi] + bat_old + "    lv_obj_add_flag(battery_label_, LV_OBJ_FLAG_HIDDEN);\n" + c[bi + len(bat_old):]
+
+          # server emotions (happy, sad, surprised...) change the face
+          c = patch(c, "bool OledDisplay::SetEmotion(const char* emotion) {\n",
+          """bool OledDisplay::SetEmotion(const char* emotion) {
+              if (face_engine_ != nullptr) {
+                  face_engine_->SetEmotion(emotion);
+                  return true;
+              }
+          """, "emotion")
+
+          write("main/display/oled_display.cc", c)
+          print("Face added")
+          PY
+          python3 add_face.py
 
       - name: Build firmware
         shell: bash
