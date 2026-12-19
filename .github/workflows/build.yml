@@ -185,16 +185,37 @@ jobs:
               /* Wink      */ {19, 30, 22, 4, 2, -5, 24, 8, 0, 17, 4},
           };
 
+          // Position every feature inside the actual face canvas. Coordinates are
+          // measured from the canvas centre, then clamped to its visible bounds.
+          void PlacePart(lv_obj_t* part, int w, int h, int r, int x, int y) {
+              w = Max(w, 1);
+              h = Max(h, 1);
+              lv_obj_t* parent = lv_obj_get_parent(part);
+              if (parent == nullptr) return;
+
+              lv_obj_update_layout(parent);
+              int pw = lv_obj_get_width(parent);
+              int ph = lv_obj_get_height(parent);
+              if (pw <= 0 || ph <= 0) return;
+
+              w = Min(w, pw);
+              h = Min(h, ph);
+              int left = pw / 2 + x - w / 2;
+              int top = ph / 2 + y - h / 2;
+              left = Max(0, Min(left, pw - w));
+              top = Max(0, Min(top, ph - h));
+
+              lv_obj_set_size(part, w, h);
+              lv_obj_set_style_radius(part, r, 0);
+              lv_obj_set_pos(part, left, top);
+          }
+
           void PlaceEye(lv_obj_t* eye, int w, int h, int r, int x, int y) {
-              lv_obj_set_size(eye, Max(w, 1), Max(h, 1));
-              lv_obj_set_style_radius(eye, r, 0);
-              lv_obj_align(eye, LV_ALIGN_CENTER, x, y);
+              PlacePart(eye, w, h, r, x, y);
           }
 
           void PlaceMouth(lv_obj_t* mouth, int w, int h, int r, int x, int y) {
-              lv_obj_set_size(mouth, Max(w, 1), Max(h, 1));
-              lv_obj_set_style_radius(mouth, r, 0);
-              lv_obj_align(mouth, LV_ALIGN_CENTER, x, y);
+              PlacePart(mouth, w, h, r, x, y);
           }
 
           #define IS(x) (strcmp(name, x) == 0)
@@ -217,6 +238,8 @@ jobs:
           }  // namespace
 
           void FaceEngine::Init(lv_obj_t* parent) {
+              // Resolve the content area's flex size before creating percentage-sized children.
+              lv_obj_update_layout(parent);
               container_ = lv_obj_create(parent);
               lv_obj_set_size(container_, LV_PCT(100), LV_PCT(100));
               lv_obj_remove_flag(container_, LV_OBJ_FLAG_SCROLLABLE);
@@ -225,6 +248,7 @@ jobs:
               lv_obj_set_style_radius(container_, 0, 0);
               lv_obj_set_style_border_width(container_, 0, 0);
               lv_obj_set_style_bg_opa(container_, LV_OPA_TRANSP, 0);
+              lv_obj_update_layout(container_);
 
               left_eye_ = lv_obj_create(container_);
               right_eye_ = lv_obj_create(container_);
@@ -234,6 +258,7 @@ jobs:
               for (lv_obj_t* p : parts) {
                   lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
                   lv_obj_set_style_bg_color(p, lv_color_white(), 0);
+                  lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
                   lv_obj_set_style_border_width(p, 0, 0);
                   lv_obj_set_style_pad_all(p, 0, 0);
               }
@@ -479,6 +504,8 @@ jobs:
               lv_obj_remove_flag(content_, LV_OBJ_FLAG_SCROLLABLE);
               lv_obj_set_style_radius(content_, 0, 0);
               lv_obj_set_style_pad_all(content_, 0, 0);
+              lv_obj_set_style_border_width(content_, 0, 0);
+              lv_obj_set_style_bg_opa(content_, LV_OPA_TRANSP, 0);
               lv_obj_set_width(content_, LV_HOR_RES);
               lv_obj_set_flex_grow(content_, 1);
 
