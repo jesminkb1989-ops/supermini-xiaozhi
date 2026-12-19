@@ -1,0 +1,111 @@
+name: Build SuperMini XiaoZhi
+
+on:
+  workflow_dispatch:
+    inputs:
+      wake_word:
+        description: "Wake word"
+        type: choice
+        default: wn9_hiesp
+        options: [wn9_hiesp, wn9_jarvis_tts, wn9_alexa]
+      source_ref:
+        description: "xiaozhi-esp32 branch or tag"
+        default: main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: 78/xiaozhi-esp32
+          ref: ${{ inputs.source_ref }}
+
+      - name: Add SuperMini board
+        shell: bash
+        run: |
+          cat > add_board.py <<'PY'
+          from pathlib import Path
+          import json, re
+
+          NAME = "supermini-s3-oled"
+          SYM = "BOARD_TYPE_SUPERMINI_S3_OLED"
+          src = Path("main/boards/bread-compact-wifi")
+          dst = Path("main/boards") / NAME
+          dst.mkdir(exist_ok=True)
+
+          code = (src / "compact_wifi_board.cc").read_text(encoding="utf-8")
+          (dst / "supermini_board.cc").write_text(code, encoding="utf-8")
+
+          cfg = (src / "config.h").read_text(encoding="utf-8")
+          pins = {
+              "AUDIO_I2S_MIC_GPIO_WS": 4,
+              "AUDIO_I2S_MIC_GPIO_SCK": 5,
+              "AUDIO_I2S_MIC_GPIO_DIN": 6,
+              "AUDIO_I2S_SPK_GPIO_DOUT": 7,
+              "AUDIO_I2S_SPK_GPIO_BCLK": 8,
+              "AUDIO_I2S_SPK_GPIO_LRCK": 9,
+              "BUILTIN_LED_GPIO": 48,
+              "BOOT_BUTTON_GPIO": 0,
+              "TOUCH_BUTTON_GPIO": 10,
+              "VOLUME_UP_BUTTON_GPIO": 1,
+              "VOLUME_DOWN_BUTTON_GPIO": 2,
+              "DISPLAY_SDA_PIN": 11,
+              "DISPLAY_SCL_PIN": 12,
+              "LAMP_GPIO": 13,
+          }
+          for macro, pin in pins.items():
+              cfg, n = re.subn(rf"(#define\s+{macro}\s+)GPIO_NUM_\d+", rf"\g<1>GPIO_NUM_{pin}", cfg)
+              assert n == 1, f"config.h changed upstream: {macro}"
+          (dst / "config.h").write_text(cfg, encoding="utf-8")
+
+          (dst / "config.json").write_text(json.dumps({
+              "type": NAME,
+              "target": "esp32s3",
+              "builds": [{"name": NAME, "sdkconfig_append": [
+                  "CONFIG_OLED_SSD1306_128X64=y",
+                  "CONFIG_SPIRAM_MODE_QUAD=y",
+                  "CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y",
+                  'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/v2/4m.csv"',
+                  "CONFIG_LV_MEM_SIZE_KILOBYTES=256",
+              ]}],
+          }, indent=4), encoding="utf-8")
+
+          def patch(path, old, new):
+              p = Path(path)
+              text = p.read_text(encoding="utf-8")
+              assert old in text, f"{path} changed upstream: {old!r}"
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+          patch("main/Kconfig.projbuild",
+                "    config BOARD_TYPE_BREAD_COMPACT_WIFI\n",
+                f'    config {SYM}\n        bool "SuperMini S3 OLED"\n'
+                "        depends on IDF_TARGET_ESP32S3\n"
+                "    config BOARD_TYPE_BREAD_COMPACT_WIFI\n")
+          patch("main/Kconfig.projbuild",
+                "depends on BOARD_TYPE_BREAD_COMPACT_WIFI || ",
+                f"depends on {SYM} || BOARD_TYPE_BREAD_COMPACT_WIFI || ")
+          patch("main/CMakeLists.txt",
+                "if(CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI)\n",
+                f'if(CONFIG_{SYM})\n    set(BOARD_DIR "{NAME}")\n'
+                "    set(BUILTIN_TEXT_FONT font_noto_sans_basic_14_1)\n"
+                "    set(BUILTIN_ICON_FONT font_material_symbols_14_1)\n"
+                "elseif(CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI)\n")
+          print("Board added")
+          PY
+          python3 add_board.py
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py supermini-s3-oled --name supermini-s3-oled \
+            --language en-US --wake-word "${{ inputs.wake_word }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: supermini-xiaozhi-firmware
+          path: build/merged-binary.bin
+          if-no-files-found: error
