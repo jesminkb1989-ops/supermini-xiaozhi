@@ -113,19 +113,25 @@ jobs:
           #include <lvgl.h>
           #include <stdint.h>
 
-          enum class FaceState { Idle, Listening, Speaking };
+          // Idle = resting face, Listening / Speaking = conversation, Busy = connecting / logging in
+          enum class FaceState { Idle, Listening, Speaking, Busy };
 
           // The order must match the table in face_engine.cc
           enum class FaceEmotion { Neutral, Happy, Love, Surprised, Sad, Angry, Sleepy, Thinking, Wink };
 
           class FaceEngine {
           public:
-              void Init(lv_obj_t* parent);
+              void Init(lv_obj_t* parent, int width, int height);
               void SetState(FaceState state);
               void SetEmotion(const char* name);
               void Update();
 
           private:
+              // Little things the face does by itself while it rests
+              enum class Action { None, LookLeft, LookRight, Happy, Yawn, Wink, Curious };
+
+              void WakeUpIfSleeping(uint32_t now);
+
               lv_obj_t* container_ = nullptr;
               lv_obj_t* left_eye_ = nullptr;
               lv_obj_t* right_eye_ = nullptr;
@@ -133,11 +139,17 @@ jobs:
 
               FaceState state_ = FaceState::Idle;
               FaceEmotion emotion_ = FaceEmotion::Neutral;
+              Action action_ = Action::None;
+
               uint32_t last_activity_ = 0;
+              uint32_t boot_start_ = 0;
+              uint32_t action_until_ = 0;
+              uint32_t next_action_at_ = 0;
 
               int move_x_ = 0;
               int move_y_ = 0;
               int blink_phase_ = 0;
+              int double_blink_ = 0;
 
               uint32_t speak_last_update_ = 0;
               int speak_mouth_target_ = 4;
@@ -146,7 +158,7 @@ jobs:
           '''
 
           # Face engine based on the MIT-licensed work of TechTalkies, extended with emotions,
-          # a sleepy look after a minute of rest, and sizes tuned for a 128x48 area.
+          # idle animations, a connecting animation and sizes tuned for a 128x48 area.
           FACE_CC = r'''#include "face_engine.h"
           #include <stdlib.h>
           #include <string.h>
@@ -158,6 +170,7 @@ jobs:
           #define EYE_X 30            // distance of each eye from the centre line
           #define EYE_X_TALK 35       // wider spacing while listening / speaking
           #define SLEEP_AFTER_MS 60000
+          #define WAKE_OPEN_MS 800    // eyes open slowly after boot / after sleeping
 
           namespace {
 
@@ -165,7 +178,7 @@ jobs:
           static inline int Max(int a, int b) { return a > b ? a : b; }
 
           // Sizes are chosen so that everything stays inside the 128 x 48 face area:
-          // eyes end above y=34 and the mouth starts below y=36 (the area centre is y=24).
+          // eyes end above y=35 and the mouth starts below y=36 (the area centre is y=24).
           struct Look {
               int lw, lh, rw, rh;   // left / right eye width and height
               int eye_r;            // eye corner radius
@@ -185,37 +198,19 @@ jobs:
               /* Wink      */ {19, 30, 22, 4, 2, -5, 24, 8, 0, 17, 4},
           };
 
-          // Position every feature inside the actual face canvas. Coordinates are
-          // measured from the canvas centre, then clamped to its visible bounds.
-          void PlacePart(lv_obj_t* part, int w, int h, int r, int x, int y) {
-              w = Max(w, 1);
-              h = Max(h, 1);
-              lv_obj_t* parent = lv_obj_get_parent(part);
-              if (parent == nullptr) return;
-
-              lv_obj_update_layout(parent);
-              int pw = lv_obj_get_width(parent);
-              int ph = lv_obj_get_height(parent);
-              if (pw <= 0 || ph <= 0) return;
-
-              w = Min(w, pw);
-              h = Min(h, ph);
-              int left = pw / 2 + x - w / 2;
-              int top = ph / 2 + y - h / 2;
-              left = Max(0, Min(left, pw - w));
-              top = Max(0, Min(top, ph - h));
-
-              lv_obj_set_size(part, w, h);
-              lv_obj_set_style_radius(part, r, 0);
-              lv_obj_set_pos(part, left, top);
-          }
+          // Yawn: squinting eyes and a tall round mouth
+          const Look kYawn = {22, 8, 22, 8, 3, -3, 12, 10, 0, 17, 5};
 
           void PlaceEye(lv_obj_t* eye, int w, int h, int r, int x, int y) {
-              PlacePart(eye, w, h, r, x, y);
+              lv_obj_set_size(eye, Max(w, 1), Max(h, 1));
+              lv_obj_set_style_radius(eye, r, 0);
+              lv_obj_align(eye, LV_ALIGN_CENTER, x, y);
           }
 
           void PlaceMouth(lv_obj_t* mouth, int w, int h, int r, int x, int y) {
-              PlacePart(mouth, w, h, r, x, y);
+              lv_obj_set_size(mouth, Max(w, 1), Max(h, 1));
+              lv_obj_set_style_radius(mouth, r, 0);
+              lv_obj_align(mouth, LV_ALIGN_CENTER, x, y);
           }
 
           #define IS(x) (strcmp(name, x) == 0)
@@ -237,15 +232,14 @@ jobs:
 
           }  // namespace
 
-          void FaceEngine::Init(lv_obj_t* parent) {
-              // Draw directly on the already-sized 128x48 content object.
-              // An extra 100%-sized child can resolve to 0px high during flex layout.
-              lv_obj_update_layout(lv_screen_active());
-              container_ = parent;
-              if (container_ == nullptr) return;
+          void FaceEngine::Init(lv_obj_t* parent, int width, int height) {
+              container_ = lv_obj_create(parent);
+              lv_obj_set_size(container_, width, height);
+              lv_obj_set_pos(container_, 0, 0);
               lv_obj_remove_flag(container_, LV_OBJ_FLAG_SCROLLABLE);
               lv_obj_set_scrollbar_mode(container_, LV_SCROLLBAR_MODE_OFF);
               lv_obj_set_style_pad_all(container_, 0, 0);
+              lv_obj_set_style_radius(container_, 0, 0);
               lv_obj_set_style_border_width(container_, 0, 0);
               lv_obj_set_style_bg_opa(container_, LV_OPA_TRANSP, 0);
 
@@ -257,38 +251,51 @@ jobs:
               for (lv_obj_t* p : parts) {
                   lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
                   lv_obj_set_style_bg_color(p, lv_color_white(), 0);
-                  lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
                   lv_obj_set_style_border_width(p, 0, 0);
                   lv_obj_set_style_pad_all(p, 0, 0);
               }
 
-              last_activity_ = lv_tick_get();
+              uint32_t now = lv_tick_get();
+              last_activity_ = now;
+              boot_start_ = now;                     // eyes open slowly at start
+              next_action_at_ = now + 4000;
 
               lv_timer_create(
                   [](lv_timer_t* t) {
                       auto face = static_cast<FaceEngine*>(lv_timer_get_user_data(t));
                       face->Update();
                   },
-                  60, this);
+                  40, this);
 
               Update();
+          }
+
+          // If the face was asleep, let the eyes open slowly again
+          void FaceEngine::WakeUpIfSleeping(uint32_t now) {
+              if (now - last_activity_ > SLEEP_AFTER_MS) {
+                  boot_start_ = now;
+              }
           }
 
           void FaceEngine::SetState(FaceState state) {
               if (state == state_) {
                   return;
               }
-              // A conversation always starts and ends with a plain face
-              if (state == FaceState::Listening || state == FaceState::Idle) {
+              uint32_t now = lv_tick_get();
+              WakeUpIfSleeping(now);
+              // Only a conversation keeps its emotion; every other change starts with a plain face
+              if (state != FaceState::Speaking) {
                   emotion_ = FaceEmotion::Neutral;
               }
               state_ = state;
-              last_activity_ = lv_tick_get();
+              last_activity_ = now;
           }
 
           void FaceEngine::SetEmotion(const char* name) {
+              uint32_t now = lv_tick_get();
+              WakeUpIfSleeping(now);
               emotion_ = MapEmotion(name);
-              last_activity_ = lv_tick_get();
+              last_activity_ = now;
           }
 
           void FaceEngine::Update() {
@@ -297,10 +304,11 @@ jobs:
 
               uint32_t now = lv_tick_get();
 
-              // Blink: close the eyes in three quick steps
+              // Blink: close the eyes in three quick steps (sometimes twice in a row)
               int cap = 1000;
-              if (blink_phase_ == 0 && rand() % 120 == 0) {
+              if (blink_phase_ == 0 && rand() % 100 == 0) {
                   blink_phase_ = 1;
+                  double_blink_ = (rand() % 4 == 0) ? 1 : 0;
               }
               switch (blink_phase_) {
                   case 1:
@@ -313,10 +321,17 @@ jobs:
                       break;
                   case 3:
                       cap = 6;
-                      blink_phase_ = 0;
+                      blink_phase_ = double_blink_ ? 1 : 0;
+                      double_blink_ = 0;
                       break;
                   default:
                       break;
+              }
+
+              // Eyes open slowly after boot or after sleeping
+              uint32_t since_open = now - boot_start_;
+              if (since_open < WAKE_OPEN_MS) {
+                  cap = Min(cap, 1 + static_cast<int>(since_open * 30 / WAKE_OPEN_MS));
               }
 
               // Eyes drift a little now and then
@@ -325,38 +340,114 @@ jobs:
                   move_y_ = (rand() % 3) - 1;
               }
 
-              // After a minute of rest the face gets sleepy
               FaceEmotion emo = emotion_;
-              if (state_ == FaceState::Idle && emo == FaceEmotion::Neutral &&
-                  now - last_activity_ > SLEEP_AFTER_MS) {
-                  emo = FaceEmotion::Sleepy;
+              bool resting = (state_ == FaceState::Idle && emo == FaceEmotion::Neutral);
+              bool sleepy = resting && (now - last_activity_ > SLEEP_AFTER_MS);
+
+              // Small actions while resting: look around, smile, wink, yawn
+              if (resting && !sleepy) {
+                  if (action_ != Action::None && now >= action_until_) {
+                      action_ = Action::None;
+                      next_action_at_ = now + 3000 + (rand() % 5000);
+                  }
+                  if (action_ == Action::None && now >= next_action_at_) {
+                      switch (rand() % 6) {
+                          case 0:
+                              action_ = Action::LookLeft;
+                              action_until_ = now + 900;
+                              break;
+                          case 1:
+                              action_ = Action::LookRight;
+                              action_until_ = now + 900;
+                              break;
+                          case 2:
+                              action_ = Action::Happy;
+                              action_until_ = now + 1200;
+                              break;
+                          case 3:
+                              action_ = Action::Yawn;
+                              action_until_ = now + 1400;
+                              break;
+                          case 4:
+                              action_ = Action::Wink;
+                              action_until_ = now + 700;
+                              break;
+                          default:
+                              action_ = Action::Curious;
+                              action_until_ = now + 800;
+                              break;
+                      }
+                  }
+              } else {
+                  action_ = Action::None;
+                  next_action_at_ = now + 3000 + (rand() % 4000);
               }
-              const Look& l = kLooks[static_cast<int>(emo)];
+
+              const Look* look = &kLooks[static_cast<int>(emo)];
+              int ax = 0;   // extra sideways look
+              switch (action_) {
+                  case Action::LookLeft:
+                      ax = -8;
+                      break;
+                  case Action::LookRight:
+                      ax = 8;
+                      break;
+                  case Action::Happy:
+                      look = &kLooks[static_cast<int>(FaceEmotion::Happy)];
+                      break;
+                  case Action::Yawn:
+                      look = &kYawn;
+                      break;
+                  case Action::Wink:
+                      look = &kLooks[static_cast<int>(FaceEmotion::Wink)];
+                      break;
+                  case Action::Curious:
+                      look = &kLooks[static_cast<int>(FaceEmotion::Surprised)];
+                      break;
+                  default:
+                      break;
+              }
+              if (sleepy) {
+                  look = &kLooks[static_cast<int>(FaceEmotion::Sleepy)];
+              }
+              const Look& l = *look;
 
               switch (state_) {
-                  case FaceState::Idle:
-                      PlaceEye(left_eye_, l.lw, Min(l.lh, cap), l.eye_r, -EYE_X + move_x_,
-                               l.eye_dy + move_y_);
-                      PlaceEye(right_eye_, l.rw, Min(l.rh, cap), l.eye_r, EYE_X + move_x_,
-                               l.eye_dy + move_y_);
-                      PlaceMouth(mouth_, l.mw, l.mh, l.m_r, l.m_dx + move_x_, l.m_dy + move_y_);
+                  case FaceState::Idle: {
+                      int jx = (action_ == Action::None ? move_x_ : 0) + ax;
+                      int jy = (action_ == Action::None ? move_y_ : 0);
+                      PlaceEye(left_eye_, l.lw, Min(l.lh, cap), l.eye_r, -EYE_X + jx, l.eye_dy + jy);
+                      PlaceEye(right_eye_, l.rw, Min(l.rh, cap), l.eye_r, EYE_X + jx, l.eye_dy + jy);
+                      PlaceMouth(mouth_, l.mw, l.mh, l.m_r, l.m_dx + jx / 2, l.m_dy + jy);
                       break;
+                  }
+
+                  case FaceState::Busy: {
+                      // Connecting: the eyes scan from side to side, the mouth pulses
+                      int t = static_cast<int>(now % 1600);
+                      int tri = t < 800 ? t : 1600 - t;       // 0..800..0
+                      int sx = (tri - 400) * 8 / 400;         // -8..8
+                      PlaceEye(left_eye_, 19, Min(26, cap), 2, -EYE_X + sx, -4);
+                      PlaceEye(right_eye_, 19, Min(26, cap), 2, EYE_X + sx, -4);
+                      PlaceMouth(mouth_, 8 + static_cast<int>((now / 300) % 3) * 4, 4, 2, sx / 2, 17);
+                      break;
+                  }
 
                   case FaceState::Listening: {
-                      // Attentive look: slightly uneven eyes and a tiny mouth
-                      int rh = Min(30, cap);
-                      int lh = Min(28, cap);
-                      PlaceEye(left_eye_, 18, lh, 2, -EYE_X_TALK, -4);
-                      PlaceEye(right_eye_, 19, rh, 2, EYE_X_TALK, -4);
+                      // Attentive look: slightly uneven eyes that gently "breathe", tiny mouth
+                      int wob = static_cast<int>((now / 300) % 2);
+                      PlaceEye(left_eye_, 18, Min(28 - wob, cap), 2, -EYE_X_TALK, -4);
+                      PlaceEye(right_eye_, 19, Min(30 - wob, cap), 2, EYE_X_TALK, -4);
                       PlaceMouth(mouth_, 10, 2, 2, -4, 17);
                       break;
                   }
 
                   case FaceState::Speaking: {
-                      PlaceEye(left_eye_, l.lw, Min(l.lh, cap), l.eye_r, -EYE_X_TALK, l.eye_dy);
-                      PlaceEye(right_eye_, l.rw, Min(l.rh, cap), l.eye_r, EYE_X_TALK, l.eye_dy);
+                      int bob = static_cast<int>((now / 200) % 2);   // eyes bounce up by one pixel
+                      PlaceEye(left_eye_, l.lw, Min(l.lh, cap), l.eye_r, -EYE_X_TALK, l.eye_dy - bob);
+                      PlaceEye(right_eye_, l.rw, Min(l.rh, cap), l.eye_r, EYE_X_TALK, l.eye_dy - bob);
 
-                      if (now - speak_last_update_ > (uint32_t)(90 + (rand() % 60))) {
+                      if (now - speak_last_update_ > static_cast<uint32_t>(90 + (rand() % 60))) {
                           speak_last_update_ = now;
                           int r = rand() % 100;
                           if (r < 20)
@@ -474,10 +565,20 @@ jobs:
               bool listening = strcmp(status, Lang::Strings::LISTENING) == 0;
               bool speaking = strcmp(status, Lang::Strings::SPEAKING) == 0;
 
+              bool busy = strcmp(status, Lang::Strings::CONNECTING) == 0 ||
+                          strcmp(status, Lang::Strings::SCANNING_WIFI) == 0 ||
+                          strcmp(status, Lang::Strings::INITIALIZING) == 0 ||
+                          strcmp(status, Lang::Strings::LOADING_PROTOCOL) == 0 ||
+                          strcmp(status, Lang::Strings::REGISTERING_NETWORK) == 0 ||
+                          strcmp(status, Lang::Strings::CHECKING_NEW_VERSION) == 0 ||
+                          strcmp(status, Lang::Strings::UPGRADING) == 0;
+
               if (listening) {
                   face_engine_->SetState(FaceState::Listening);
               } else if (speaking) {
                   face_engine_->SetState(FaceState::Speaking);
+              } else if (busy) {
+                  face_engine_->SetState(FaceState::Busy);
               } else {
                   face_engine_->SetState(FaceState::Idle);
               }
@@ -498,24 +599,24 @@ jobs:
           s = c.index("    /* Content */\n", start_fn)
           e = c.index("    low_battery_popup_ = lv_obj_create(screen);", s)
           NEW = '''    /* Content: animated face, with a text overlay for system messages */
+              // Fixed pixel sizes: the top bar is 16 px, the face area is everything below it
+              const int face_w = LV_HOR_RES;
+              const int face_h = LV_VER_RES - 16;
+
               content_ = lv_obj_create(container_);
+              lv_obj_set_size(content_, face_w, face_h);
               lv_obj_set_scrollbar_mode(content_, LV_SCROLLBAR_MODE_OFF);
               lv_obj_remove_flag(content_, LV_OBJ_FLAG_SCROLLABLE);
               lv_obj_set_style_radius(content_, 0, 0);
               lv_obj_set_style_pad_all(content_, 0, 0);
               lv_obj_set_style_border_width(content_, 0, 0);
-              lv_obj_set_style_bg_opa(content_, LV_OPA_TRANSP, 0);
-              lv_obj_set_size(content_, LV_HOR_RES, 48);
-              lv_obj_set_flex_grow(content_, 0);
-
-              // Force the parent layout to calculate the 128x48 face area first.
-              lv_obj_update_layout(lv_screen_active());
 
               face_engine_ = new FaceEngine();
-              face_engine_->Init(content_);
+              face_engine_->Init(content_, face_w, face_h);
 
               content_right_ = lv_obj_create(content_);
-              lv_obj_set_size(content_right_, LV_PCT(100), LV_PCT(100));
+              lv_obj_set_size(content_right_, face_w, face_h);
+              lv_obj_set_pos(content_right_, 0, 0);
               lv_obj_set_scrollbar_mode(content_right_, LV_SCROLLBAR_MODE_OFF);
               lv_obj_set_scroll_dir(content_right_, LV_DIR_VER);
               lv_obj_set_style_radius(content_right_, 0, 0);
@@ -527,10 +628,8 @@ jobs:
               lv_label_set_text(chat_message_label_, "");
               lv_label_set_long_mode(chat_message_label_, LV_LABEL_LONG_WRAP);
               lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_LEFT, 0);
-              lv_obj_set_width(chat_message_label_, LV_PCT(100));
+              lv_obj_set_width(chat_message_label_, face_w);
               (void)large_icon_font;
-              lv_obj_update_layout(lv_screen_active());
-              if (face_engine_ != nullptr) face_engine_->Update();
 
           '''
           c = c[:s] + NEW + c[e:]
@@ -554,6 +653,62 @@ jobs:
           print("Face added")
           PY
           python3 add_face.py
+
+      - name: Speed up Wi-Fi and startup
+        shell: bash
+        run: |
+          cat > add_speed.py <<'PY'
+          from pathlib import Path
+
+          def read(p): return Path(p).read_text(encoding="utf-8")
+          def write(p, s): Path(p).write_text(s, encoding="utf-8")
+          def patch(text, old, new, label):
+              assert text.count(old) == 1, f"upstream changed ({label}): found {text.count(old)}"
+              return text.replace(old, new, 1)
+
+          # 1) No battery on this board: keep Wi-Fi at full speed all the time.
+          #    (the default "low power" mode lets the radio sleep between packets, which makes
+          #     the link slower and sometimes looks connected while nothing gets through)
+          b = read("main/boards/supermini-s3-oled/supermini_board.cc")
+          b = patch(b, "    virtual Led* GetLed() override {",
+          """    // Powered from USB: always keep the Wi-Fi radio fully awake
+              virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+                  (void)level;
+                  WifiBoard::SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+              }
+
+              virtual Led* GetLed() override {""", "board power")
+          write("main/boards/supermini-s3-oled/supermini_board.cc", b)
+
+          # 2) A public DNS as a backup, so name lookups still work when the router's DNS is slow
+          w = read("main/boards/common/wifi_board.cc")
+          w = patch(w, "#include <esp_log.h>\n", "#include <esp_log.h>\n#include <esp_netif.h>\n", "netif include")
+          w = patch(w, '            ESP_LOGI(TAG, "Connected to WiFi: %s", data.c_str());\n            break;',
+          '''            ESP_LOGI(TAG, "Connected to WiFi: %s", data.c_str());
+                      {
+                          esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+                          if (netif != nullptr) {
+                              esp_netif_dns_info_t dns = {};
+                              dns.ip.type = ESP_IPADDR_TYPE_V4;
+                              dns.ip.u_addr.ip4.addr = ESP_IP4TOADDR(8, 8, 8, 8);
+                              esp_netif_set_dns_info(netif, ESP_NETIF_DNS_BACKUP, &dns);
+                          }
+                      }
+                      break;''', "dns")
+          write("main/boards/common/wifi_board.cc", w)
+
+          # 3) Version check at startup: retry after 2, 4, 8 seconds instead of 10, 20, 40 ...
+          a = read("main/application.cc")
+          a = patch(a, "    const int MAX_RETRY = 10;\n    int retry_count = 0;\n    int retry_delay = 10;  // Initial retry delay in seconds\n",
+                       "    const int MAX_RETRY = 30;\n    int retry_count = 0;\n    int retry_delay = 2;  // Initial retry delay in seconds\n", "retry init")
+          a = patch(a, "            retry_delay *= 2;  // Double the retry delay\n",
+                       "            retry_delay = (retry_delay < 8) ? retry_delay * 2 : 8;  // 2, 4, 8, 8 ...\n", "retry growth")
+          a = patch(a, "        retry_delay = 10;  // Reset retry delay\n",
+                       "        retry_delay = 2;  // Reset retry delay\n", "retry reset")
+          write("main/application.cc", a)
+          print("Speed patches added")
+          PY
+          python3 add_speed.py
 
       - name: Build firmware
         shell: bash
