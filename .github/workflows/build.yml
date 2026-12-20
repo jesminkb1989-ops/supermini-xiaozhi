@@ -16,6 +16,14 @@ on:
         description: "Use the MPU6050 motion sensor on GPIO1 (SCL) and GPIO2 (SDA); needs the animated face"
         type: boolean
         default: true
+      flip_gaze:
+        description: "Motion sensor: turn this on if the eyes look the WRONG way when you tilt it"
+        type: boolean
+        default: false
+      swap_axes:
+        description: "Motion sensor: turn this on if tilting left-right moves the eyes up-down instead"
+        type: boolean
+        default: false
       source_ref:
         description: "xiaozhi-esp32 branch or tag"
         default: main
@@ -78,6 +86,7 @@ jobs:
                   "CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y",
                   'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/v2/4m.csv"',
                   "CONFIG_LV_MEM_SIZE_KILOBYTES=256",
+                  "CONFIG_LV_DEF_REFR_PERIOD=25",
               ]}],
           }, indent=4), encoding="utf-8")
 
@@ -142,12 +151,12 @@ jobs:
               void SetState(FaceState state);
               void SetEmotion(const char* name);
               void Update();
-              void MotionEvent(int event, int gaze);
+              void MotionEvent(int event, int gaze_x, int gaze_y);
 
           private:
               // Little things the face does by itself while it rests
               enum class Action {
-                  None, LookLeft, LookRight, Happy, Yawn, Wink, Curious, Dizzy, Bored, Laugh, Kiss, Love
+                  None, LookLeft, LookRight, Happy, Yawn, Wink, Curious, Dizzy, Bored, Laugh, Kiss, Love, Silly
               };
 
               // Last values sent to LVGL, so that unchanged parts are not redrawn
@@ -156,13 +165,15 @@ jobs:
               };
 
               void WakeUpIfSleeping(uint32_t now);
-              void Place(int idx, lv_obj_t* obj, lv_obj_t* lid, int w, int h, int r, int x, int y,
-                         int lid_pct);
+              void Place(int idx, lv_obj_t* obj, lv_obj_t* lid, lv_obj_t* shine, int w, int h, int r, int x,
+                         int y, int lid_pct);
 
               lv_obj_t* container_ = nullptr;
               lv_obj_t* left_eye_ = nullptr;
               lv_obj_t* right_eye_ = nullptr;
               lv_obj_t* mouth_ = nullptr;
+              lv_obj_t* left_shine_ = nullptr;
+              lv_obj_t* right_shine_ = nullptr;
               lv_obj_t* left_lid_ = nullptr;
               lv_obj_t* right_lid_ = nullptr;
               lv_obj_t* tear_ = nullptr;
@@ -183,6 +194,7 @@ jobs:
               int move_x_ = 0;
               int move_y_ = 0;
               int motion_gaze_ = 0;
+              int motion_gaze_y_ = 0;
               int blink_phase_ = 0;
               int double_blink_ = 0;
 
@@ -319,6 +331,8 @@ jobs:
               left_eye_ = lv_obj_create(container_);
               right_eye_ = lv_obj_create(container_);
               mouth_ = lv_obj_create(container_);
+              left_shine_ = lv_obj_create(container_);  // a little highlight in each eye
+              right_shine_ = lv_obj_create(container_);
               left_lid_ = lv_obj_create(container_);    // eyelids are drawn above the eyes
               right_lid_ = lv_obj_create(container_);
               tear_ = lv_obj_create(container_);
@@ -329,6 +343,16 @@ jobs:
                   lv_obj_set_style_bg_color(p, ink, 0);   // same colour as the readable text
                   lv_obj_set_style_border_width(p, 0, 0);
                   lv_obj_set_style_pad_all(p, 0, 0);
+              }
+              lv_obj_t* shines[] = {left_shine_, right_shine_};
+              for (lv_obj_t* p : shines) {
+                  lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+                  lv_obj_set_style_bg_color(p, paper, 0);
+                  lv_obj_set_style_border_width(p, 0, 0);
+                  lv_obj_set_style_pad_all(p, 0, 0);
+                  lv_obj_set_style_radius(p, 2, 0);
+                  lv_obj_set_size(p, 5, 5);
+                  lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN);
               }
               lv_obj_t* paper_parts[] = {left_lid_, right_lid_};
               for (lv_obj_t* p : paper_parts) {
@@ -359,7 +383,7 @@ jobs:
                       auto face = static_cast<FaceEngine*>(lv_timer_get_user_data(t));
                       face->Update();
                   },
-                  40, this);
+                  30, this);
 
               Update();
           }
@@ -393,8 +417,8 @@ jobs:
           }
 
           // Moves one eye or the mouth, and its eyelid. Skips the work if nothing changed.
-          void FaceEngine::Place(int idx, lv_obj_t* obj, lv_obj_t* lid, int w, int h, int r, int x,
-                                 int y, int lid_pct) {
+          void FaceEngine::Place(int idx, lv_obj_t* obj, lv_obj_t* lid, lv_obj_t* shine, int w, int h,
+                                 int r, int x, int y, int lid_pct) {
               w = Max(w, 1);
               h = Max(h, 1);
               Geo& g = geo_[idx];
@@ -411,6 +435,16 @@ jobs:
               lv_obj_set_size(obj, w, h);
               lv_obj_set_style_radius(obj, r, 0);
               lv_obj_align(obj, LV_ALIGN_CENTER, x, y);
+
+              // The highlight only shows in big, open eyes (it disappears when they blink or squint)
+              if (shine != nullptr) {
+                  if (h >= 20 && w >= 14 && lid_pct == 0) {
+                      lv_obj_align(shine, LV_ALIGN_CENTER, x - w / 5, y - h / 5);
+                      Show(shine, true);
+                  } else {
+                      Show(shine, false);
+                  }
+              }
 
               if (lid != nullptr) {
                   int lh = h * lid_pct / 100;
@@ -432,7 +466,7 @@ jobs:
 
               // Blink: close the eyes in three quick steps (sometimes twice in a row)
               int cap = 1000;
-              if (blink_phase_ == 0 && rand() % 100 == 0) {
+              if (blink_phase_ == 0 && rand() % 130 == 0) {
                   blink_phase_ = 1;
                   double_blink_ = (rand() % 4 == 0) ? 1 : 0;
               }
@@ -461,7 +495,7 @@ jobs:
               }
 
               // Eyes drift a little now and then
-              if (rand() % 40 == 0) {
+              if (rand() % 52 == 0) {
                   move_x_ = (rand() % 5) - 2;
                   move_y_ = (rand() % 3) - 1;
               }
@@ -553,6 +587,9 @@ jobs:
                   case Action::Love:
                       look = &kLooks[static_cast<int>(FaceEmotion::Love)];
                       break;
+                  case Action::Silly:
+                      look = &kLooks[static_cast<int>(FaceEmotion::Silly)];
+                      break;
                   default:
                       break;
               }
@@ -575,7 +612,8 @@ jobs:
               switch (state_) {
                   case FaceState::Idle: {
                       int jx = (action_ == Action::None ? move_x_ + motion_gaze_ : 0) + ax + l.ex;
-                      int jy = (action_ == Action::None ? move_y_ : 0) + bounce;
+                      int gy = (action_ == Action::None ? motion_gaze_y_ : 0);   // tilt up / down
+                      int jy = (action_ == Action::None ? move_y_ : 0) + bounce + gy;
                       int mw = l.mw;
                       if (dizzy) {
                           int k = static_cast<int>((now / 120) % 8);
@@ -583,11 +621,11 @@ jobs:
                           jy += kDizzyY[k];
                           mw = ((now / 200) % 2) ? 18 : 10;
                       }
-                      Place(0, left_eye_, left_lid_, l.lw + pulse, Min(l.lh + pulse, cap), l.eye_r,
+                      Place(0, left_eye_, left_lid_, left_shine_, l.lw + pulse, Min(l.lh + pulse, cap), l.eye_r,
                             -EYE_X + jx, l.eye_dy + jy, l.lid);
-                      Place(1, right_eye_, right_lid_, l.rw + pulse, Min(l.rh + pulse, cap), l.eye_r,
+                      Place(1, right_eye_, right_lid_, right_shine_, l.rw + pulse, Min(l.rh + pulse, cap), l.eye_r,
                             EYE_X + jx, l.eye_dy + jy, l.lid);
-                      Place(2, mouth_, nullptr, mw, mouth_h, l.m_r, l.m_dx + jx / 2, l.m_dy + bounce, 0);
+                      Place(2, mouth_, nullptr, nullptr, mw, mouth_h, l.m_r, l.m_dx + jx / 2, l.m_dy + bounce + (gy > 1 ? 1 : gy), 0);
                       want_tear = (l.flags & F_TEAR) != 0;
                       tear_x = -EYE_X + jx;
                       want_zzz = sleepy;
@@ -599,9 +637,9 @@ jobs:
                       int t = static_cast<int>(now % 1600);
                       int tri = t < 800 ? t : 1600 - t;       // 0..800..0
                       int sx = (tri - 400) * 8 / 400;         // -8..8
-                      Place(0, left_eye_, left_lid_, 19, Min(26, cap), 2, -EYE_X + sx, -4, 0);
-                      Place(1, right_eye_, right_lid_, 19, Min(26, cap), 2, EYE_X + sx, -4, 0);
-                      Place(2, mouth_, nullptr, 8 + static_cast<int>((now / 300) % 3) * 4, 4, 2, sx / 2,
+                      Place(0, left_eye_, left_lid_, left_shine_, 19, Min(26, cap), 2, -EYE_X + sx, -4, 0);
+                      Place(1, right_eye_, right_lid_, right_shine_, 19, Min(26, cap), 2, EYE_X + sx, -4, 0);
+                      Place(2, mouth_, nullptr, nullptr, 8 + static_cast<int>((now / 300) % 3) * 4, 4, 2, sx / 2,
                             17, 0);
                       break;
                   }
@@ -609,9 +647,9 @@ jobs:
                   case FaceState::Listening: {
                       // Attentive look: slightly uneven eyes that gently "breathe", tiny mouth
                       int wob = static_cast<int>((now / 300) % 2);
-                      Place(0, left_eye_, left_lid_, 18, Min(28 - wob, cap), 2, -EYE_X_TALK, -4, 0);
-                      Place(1, right_eye_, right_lid_, 19, Min(30 - wob, cap), 2, EYE_X_TALK, -4, 0);
-                      Place(2, mouth_, nullptr, 10, 2, 2, -4, 17, 0);
+                      Place(0, left_eye_, left_lid_, left_shine_, 18, Min(28 - wob, cap), 2, -EYE_X_TALK, -4, 0);
+                      Place(1, right_eye_, right_lid_, right_shine_, 19, Min(30 - wob, cap), 2, EYE_X_TALK, -4, 0);
+                      Place(2, mouth_, nullptr, nullptr, 10, 2, 2, -4, 17, 0);
                       break;
                   }
 
@@ -620,9 +658,9 @@ jobs:
                       bool talking = (g_face_audio_ms != 0) && (now - g_face_audio_ms < 160);
                       int bob = talking ? static_cast<int>((now / 200) % 2) : 0;   // eyes bounce while talking
                       int dy = l.eye_dy - bob + bounce;
-                      Place(0, left_eye_, left_lid_, l.lw + pulse, Min(l.lh + pulse, cap), l.eye_r,
+                      Place(0, left_eye_, left_lid_, left_shine_, l.lw + pulse, Min(l.lh + pulse, cap), l.eye_r,
                             -EYE_X_TALK + l.ex, dy, l.lid);
-                      Place(1, right_eye_, right_lid_, l.rw + pulse, Min(l.rh + pulse, cap), l.eye_r,
+                      Place(1, right_eye_, right_lid_, right_shine_, l.rw + pulse, Min(l.rh + pulse, cap), l.eye_r,
                             EYE_X_TALK + l.ex, dy, l.lid);
 
                       int target = 2;   // closed mouth in the pauses
@@ -634,7 +672,7 @@ jobs:
                       else if (speak_mouth_current_ > target)
                           speak_mouth_current_ = Max(speak_mouth_current_ - 3, target);
 
-                      Place(2, mouth_, nullptr, Min(Max(l.mw, 15), 28), speak_mouth_current_, 8, 0,
+                      Place(2, mouth_, nullptr, nullptr, Min(Max(l.mw, 15), 28), speak_mouth_current_, 8, 0,
                             17 + bounce, 0);
                       want_tear = (l.flags & F_TEAR) != 0;
                       tear_x = -EYE_X_TALK + l.ex;
@@ -660,28 +698,56 @@ jobs:
               Show(zzz_, want_zzz);
           }
 
-          // Events from the motion sensor: 1 picked up / nudged, 2 shaken, 3 upside down, 4 free fall
-          void FaceEngine::MotionEvent(int event, int gaze) {
-              motion_gaze_ = Max(-8, Min(8, gaze));
+          // Events from the motion sensor:
+          // 1 picked up / nudged, 2 shaken or swung hard, 3 upside down, 4 free fall,
+          // 5 held (tiny movements: only keeps the face awake), 6 moved (also wakes the face up),
+          // 7 rocked gently, 8 double tap
+          void FaceEngine::MotionEvent(int event, int gaze_x, int gaze_y) {
+              motion_gaze_ = Max(-8, Min(8, gaze_x));
+              motion_gaze_y_ = Max(-2, Min(2, gaze_y));
               if (event == 0) {
                   return;
               }
               uint32_t now = lv_tick_get();
+              if (event == 5) {
+                  // Being held keeps the face awake, but tiny vibrations never wake a sleeping face
+                  if (now - last_activity_ <= SLEEP_AFTER_MS) {
+                      last_activity_ = now;
+                  }
+                  return;
+              }
               WakeUpIfSleeping(now);        // the eyes open slowly if the face was asleep
               last_activity_ = now;
-              if (state_ != FaceState::Idle || emotion_ != FaceEmotion::Neutral) {
-                  return;                   // never interrupt a conversation
+              if (event == 6 || state_ != FaceState::Idle || emotion_ != FaceEmotion::Neutral) {
+                  return;                   // plain movement, or a conversation is going on
               }
               switch (event) {
                   case 2:
-                  case 3:
                       action_ = Action::Dizzy;
-                      action_until_ = now + (event == 2 ? 2500 : 1500);
+                      action_until_ = now + 2500;
                       break;
-                  default:
+                  case 3:
+                      action_ = Action::Silly;
+                      action_until_ = now + 1800;
+                      break;
+                  case 4:
                       action_ = Action::Curious;
-                      action_until_ = now + (event == 4 ? 1200 : 900);
+                      action_until_ = now + 1200;
                       break;
+                  case 7:   // gently rocked
+                      action_ = Action::Love;
+                      action_until_ = now + 2200;
+                      break;
+                  case 8:   // double tap: tickled
+                      action_ = Action::Laugh;
+                      action_until_ = now + 1600;
+                      break;
+                  default: {
+                      int r = rand() % 4;   // a nudge makes the face curious, happy or wink
+                      action_ = (r < 2) ? Action::Curious : (r == 2 ? Action::Happy : Action::Wink);
+                      action_until_ = now + ((r < 2) ? 800 : (r == 2 ? 1200 : 700));
+                      break;
+                  }
               }
               next_action_at_ = action_until_ + 3000;
           }
@@ -934,12 +1000,68 @@ jobs:
           a = patch(a, "        retry_delay = 10;  // Reset retry delay\n",
                        "        retry_delay = 2;  // Reset retry delay\n", "retry reset")
           write("main/application.cc", a)
+
+          # 4) Wi-Fi that keeps trying. Before, one 60 second failure switched the board into the
+          #    "Xiaozhi-XXXX" hotspot (config mode) and it never tried again: that is the
+          #    "sometimes it does not connect at all" problem.
+          w = read("main/boards/common/wifi_board.cc")
+          w = patch(w, "#include <esp_mac.h>\n", "#include <esp_mac.h>\n#include <esp_wifi.h>\n", "wifi include")
+          w = patch(w, "static constexpr int CONNECT_TIMEOUT_SEC = 60;\n",
+          """static constexpr int CONNECT_TIMEOUT_SEC = 25;
+          // After this many failed attempts in a row the config hotspot is started (as before)
+          static constexpr int MAX_CONNECT_ATTEMPTS = 10;
+          static int s_connect_attempts = 0;
+          """, "timeout const")
+          w = patch(w, "            // Stop timeout timer\n            esp_timer_stop(connect_timer_);\n",
+                    "            // Stop timeout timer\n            esp_timer_stop(connect_timer_);\n            s_connect_attempts = 0;\n", "reset attempts")
+          w = patch(w, '            ESP_LOGI(TAG, "WiFi connecting to %s", data.c_str());\n            break;',
+          """            ESP_LOGI(TAG, "WiFi connecting to %s", data.c_str());
+                      // 20 MHz channels are much more reliable with phone hotspots and weak antennas
+                      esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+                      break;""", "ht20")
+          w = patch(w, '            ESP_LOGW(TAG, "WiFi disconnected");\n            break;',
+          """            ESP_LOGW(TAG, "WiFi disconnected");
+                      if (!in_config_mode_) {
+                          // If the link does not come back by itself, the timer restarts the connection
+                          esp_timer_stop(connect_timer_);
+                          esp_timer_start_once(connect_timer_, CONNECT_TIMEOUT_SEC * 1000000ULL);
+                      }
+                      break;""", "disconnected")
+          w = patch(w, """    auto* board = static_cast<WifiBoard*>(arg);
+              ESP_LOGW(TAG, "WiFi connection timeout, entering config mode");
+
+              WifiManager::GetInstance().StopStation();
+              board->StartWifiConfigMode();
+          }""", """    auto* board = static_cast<WifiBoard*>(arg);
+              if (board->in_config_mode_) {
+                  return;
+              }
+              if (++s_connect_attempts < MAX_CONNECT_ATTEMPTS) {
+                  // Do not give up: scan and connect again from scratch
+                  ESP_LOGW(TAG, "WiFi connection timeout, trying again (%d/%d)", s_connect_attempts,
+                           MAX_CONNECT_ATTEMPTS);
+                  WifiManager::GetInstance().StopStation();
+                  vTaskDelay(pdMS_TO_TICKS(300));
+                  esp_timer_start_once(board->connect_timer_, CONNECT_TIMEOUT_SEC * 1000000ULL);
+                  WifiManager::GetInstance().StartStation();
+                  return;
+              }
+              s_connect_attempts = 0;
+              ESP_LOGW(TAG, "WiFi connection failed many times, entering config mode");
+
+              WifiManager::GetInstance().StopStation();
+              board->StartWifiConfigMode();
+          }""", "timeout handler")
+          write("main/boards/common/wifi_board.cc", w)
           print("Speed patches added")
           PY
           python3 add_speed.py
 
       - name: Add motion sensor
         if: ${{ inputs.animated_face && inputs.motion_sensor }}
+        env:
+          FLIP_GAZE: ${{ inputs.flip_gaze }}
+          SWAP_AXES: ${{ inputs.swap_axes }}
         shell: bash
         run: |
           cat > add_motion.py <<'PY'
@@ -960,10 +1082,11 @@ jobs:
           // The sensor has its own two wires (GPIO1 = SCL, GPIO2 = SDA) and is started last, after Wi-Fi.
           class MpuMotion {
           public:
-              // event: 0 = none, 1 = picked up / nudged (wake up), 2 = shaken,
-              //        3 = turned upside down, 4 = free fall
-              // gaze: -8..8, which way the face should look when the board is tilted
-              using Callback = std::function<void(int event, int gaze)>;
+              // event: 0 none, 1 picked up / nudged, 2 shaken or swung hard (dizzy), 3 upside down,
+              //        4 free fall, 5 held (keeps the face awake), 6 moved (wakes the face up),
+              //        7 rocked gently, 8 double tap
+              // gaze_x -8..8 and gaze_y -2..2: which way the face looks, relative to the resting pose
+              using Callback = std::function<void(int event, int gaze_x, int gaze_y)>;
               static void Start(int sda_pin, int scl_pin, Callback callback);
           };
           '''
@@ -979,8 +1102,9 @@ jobs:
 
           #define TAG "MpuMotion"
 
-          // Set to -1 if the eyes look the wrong way when you tilt the board
-          #define MPU_GAZE_SIGN 1
+          // Which way the eyes follow the tilt (set by the workflow options)
+          #define MPU_GAZE_SIGN @SIGN@
+          #define MPU_SWAP_AXES @SWAP@
 
           namespace {
 
@@ -988,6 +1112,11 @@ jobs:
               int sda;
               int scl;
               MpuMotion::Callback callback;
+          };
+
+          struct Sample {
+              float ax, ay, az;   // acceleration (raw units)
+              float gyro;         // rotation speed (raw units)
           };
 
           bool WifiHasIp() {
@@ -1006,14 +1135,22 @@ jobs:
               return i2c_master_transmit_receive(dev, &reg, 1, out, len, 100) == ESP_OK;
           }
 
-          bool ReadAccel(i2c_master_dev_handle_t dev, float* x, float* y, float* z) {
-              uint8_t raw[6];
-              if (!ReadRegs(dev, 0x3B, raw, 6)) return false;
-              *x = static_cast<int16_t>((raw[0] << 8) | raw[1]);
-              *y = static_cast<int16_t>((raw[2] << 8) | raw[3]);
-              *z = static_cast<int16_t>((raw[4] << 8) | raw[5]);
+          float Word(const uint8_t* raw, int i) {
+              return static_cast<float>(static_cast<int16_t>((raw[i] << 8) | raw[i + 1]));
+          }
+
+          bool ReadSample(i2c_master_dev_handle_t dev, Sample* s) {
+              uint8_t raw[14] = {};
+              if (!ReadRegs(dev, 0x3B, raw, 14)) return false;   // acceleration, temperature, rotation
+              s->ax = Word(raw, 0);
+              s->ay = Word(raw, 2);
+              s->az = Word(raw, 4);
+              float gx = Word(raw, 8), gy = Word(raw, 10), gz = Word(raw, 12);
+              s->gyro = sqrtf(gx * gx + gy * gy + gz * gz);
               return true;
           }
+
+          int Clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
           void MotionTask(void* arg) {
               Ctx* ctx = static_cast<Ctx*>(arg);
@@ -1058,7 +1195,8 @@ jobs:
                   }
               }
               if (dev == nullptr) {
-                  ESP_LOGW(TAG, "No motion sensor found (SDA GPIO%d, SCL GPIO%d), motion features are off", ctx->sda, ctx->scl);
+                  ESP_LOGW(TAG, "No motion sensor found (SDA GPIO%d, SCL GPIO%d), motion features are off",
+                           ctx->sda, ctx->scl);
                   i2c_del_master_bus(bus);
                   delete ctx;
                   vTaskDelete(nullptr);
@@ -1068,37 +1206,46 @@ jobs:
               WriteReg(dev, 0x6B, 0x00);   // wake up from sleep
               vTaskDelay(pdMS_TO_TICKS(100));
               WriteReg(dev, 0x1A, 0x03);   // low-pass filter
+              WriteReg(dev, 0x1B, 0x08);   // rotation range about +-500 deg/s
               WriteReg(dev, 0x1C, 0x08);   // about +-4 g (clones may ignore it, so 1 g is measured below)
               vTaskDelay(pdMS_TO_TICKS(50));
 
-              // Measure what "1 g" looks like in raw numbers while the board rests
-              float one_g = 0;
+              // While the board rests: measure what "1 g" is in raw numbers and remember the resting pose
+              float one_g = 0, sum_x = 0, sum_y = 0;
               int samples = 0;
               for (int i = 0; i < 25; i++) {
-                  float x, y, z;
-                  if (ReadAccel(dev, &x, &y, &z)) {
-                      one_g += sqrtf(x * x + y * y + z * z);
+                  Sample s = {};
+                  if (ReadSample(dev, &s)) {
+                      one_g += sqrtf(s.ax * s.ax + s.ay * s.ay + s.az * s.az);
+                      sum_x += s.ax;
+                      sum_y += s.ay;
                       samples++;
                   }
                   vTaskDelay(pdMS_TO_TICKS(40));
               }
               one_g = samples > 0 ? one_g / samples : 0;
               if (one_g < 500) one_g = 8192;
+              float rest_x = samples > 0 ? sum_x / samples / one_g : 0;
+              float rest_y = samples > 0 ? sum_y / samples / one_g : 0;
               ESP_LOGI(TAG, "1 g = %.0f raw units", one_g);
 
               float px = 0, py = 0, pz = 0;
-              bool first = true;
-              uint32_t last_poke = 0, last_shake = 0, last_fall = 0, last_send = 0, shake_start = 0;
-              int shake_hits = 0, flip_count = 0, fall_count = 0, last_gaze = 0;
-              bool flipped = false;
+              float smooth_x = 0, smooth_y = 0;
+              bool first = true, flipped = false;
+              uint32_t last_poke = 0, last_dizzy = 0, last_fall = 0, last_send = 0;
+              uint32_t last_move = 0, last_hold = 0, shake_start = 0;
+              int shake_hits = 0, swing_count = 0, spin_count = 0, flip_count = 0, fall_count = 0;
+              int still_count = 0, last_gx = 0, last_gy = 0;
+              int quiet_run = 0, rock_flips = 0, last_sign = 0;
+              uint32_t last_tap = 0, rock_start = 0, last_rock = 0;
 
               for (;;) {
                   vTaskDelay(pdMS_TO_TICKS(40));
                   uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
 
-                  float rx, ry, rz;
-                  if (!ReadAccel(dev, &rx, &ry, &rz)) continue;
-                  float gx = rx / one_g, gy = ry / one_g, gz = rz / one_g;
+                  Sample s = {};
+                  if (!ReadSample(dev, &s)) continue;
+                  float gx = s.ax / one_g, gy = s.ay / one_g, gz = s.az / one_g;
                   if (first) {
                       px = gx;
                       py = gy;
@@ -1106,65 +1253,133 @@ jobs:
                       first = false;
                   }
                   float dx = gx - px, dy = gy - py, dz = gz - pz;
-                  float delta = sqrtf(dx * dx + dy * dy + dz * dz);   // how hard it moved
+                  float delta = sqrtf(dx * dx + dy * dy + dz * dz);   // how hard it moved just now
                   float mag = sqrtf(gx * gx + gy * gy + gz * gz);
                   px = gx;
                   py = gy;
                   pz = gz;
 
-                  int event = 0;
-
-                  // Shake: several strong jolts within one second
-                  if (delta > 1.0f) {
-                      if (now - shake_start > 1000) {
-                          shake_start = now;
-                          shake_hits = 0;
-                      }
-                      shake_hits++;
+                  // The face looks the way the board is tilted, compared with its resting pose
+                  float tx = gx - rest_x, ty = gy - rest_y;
+                  if (MPU_SWAP_AXES) {
+                      float tmp = tx;
+                      tx = ty;
+                      ty = tmp;
                   }
-                  if (shake_hits >= 3 && now - last_shake > 3000) {
-                      event = 2;
-                      last_shake = now;
-                      shake_hits = 0;
-                  } else if (delta > 0.35f && now - last_poke > 600 && now - last_shake > 1500) {
-                      event = 1;   // picked up or nudged: wake up
-                      last_poke = now;
+                  smooth_x = smooth_x * 0.6f + tx * 14.0f * MPU_GAZE_SIGN * 0.4f;
+                  smooth_y = smooth_y * 0.6f + ty * 6.0f * MPU_GAZE_SIGN * 0.4f;
+                  int gaze_x = Clamp(static_cast<int>(smooth_x), -8, 8);
+                  int gaze_y = Clamp(static_cast<int>(smooth_y), -2, 2);
+                  if (gz < -0.5f || mag < 0.5f) {   // upside down or falling: looking around makes no sense
+                      gaze_x = 0;
+                      gaze_y = 0;
                   }
+                  bool tilt_changed = abs(gaze_x - last_gx) >= 2;
 
-                  // Upside down for more than half a second
-                  if (gz < -0.7f) {
-                      if (flip_count < 15) flip_count++;
-                      if (flip_count == 15 && !flipped) {
-                          flipped = true;
-                          event = 3;
+                  // After 20 seconds without any movement, the current pose becomes the new resting pose
+                  if (delta < 0.02f) {
+                      if (++still_count >= 500) {
+                          rest_x = gx;
+                          rest_y = gy;
+                          still_count = 0;
                       }
                   } else {
-                      flip_count = 0;
-                      flipped = false;
+                      still_count = 0;
                   }
 
-                  // Free fall
+                  // ---- what happened? ----
+                  if (now - shake_start > 1000) shake_hits = 0;
+                  if (delta > 1.0f) {
+                      if (shake_hits == 0) shake_start = now;
+                      shake_hits++;
+                  }
+                  swing_count = (delta > 0.6f) ? swing_count + 1 : 0;       // a hard swing, ~0.16 s
+                  spin_count = (s.gyro > 16000.0f) ? spin_count + 1 : 0;    // fast spinning
+                  bool ev_dizzy = (shake_hits >= 3 || swing_count >= 4 || spin_count >= 3) &&
+                                  now - last_dizzy > 1000;
+
+                  bool ev_fall = false;
                   if (mag < 0.25f) {
                       if (++fall_count == 3 && now - last_fall > 3000) {
-                          event = 4;
+                          ev_fall = true;
                           last_fall = now;
                       }
                   } else {
                       fall_count = 0;
                   }
 
-                  // The face looks the way the board is tilted
-                  int gaze = static_cast<int>(gx * 12.0f) * MPU_GAZE_SIGN;
-                  if (gaze > 8) gaze = 8;
-                  if (gaze < -8) gaze = -8;
-                  if (event == 0 && abs(gaze - last_gaze) >= 4 && now - last_poke > 600) {
-                      event = 1;   // tilting also wakes the face up
-                      last_poke = now;
+                  bool ev_flip = false;
+                  if (gz < -0.7f) {
+                      if (flip_count < 15) flip_count++;
+                      if (flip_count == 15 && !flipped) {
+                          flipped = true;
+                          ev_flip = true;
+                      }
+                  } else {
+                      flip_count = 0;
+                      flipped = false;
                   }
 
-                  if (event != 0 || (gaze != last_gaze && now - last_send > 120)) {
-                      ctx->callback(event, gaze);
-                      last_gaze = gaze;
+                  // Double tap: two short knocks within 0.7 s, each one after a quiet moment
+                  bool ev_dtap = false;
+                  if (delta > 0.4f && delta < 1.5f && quiet_run >= 3) {
+                      if (last_tap != 0 && now - last_tap > 120 && now - last_tap < 700) {
+                          ev_dtap = true;
+                          last_tap = 0;
+                      } else {
+                          last_tap = now;
+                      }
+                  }
+                  quiet_run = (delta < 0.1f) ? quiet_run + 1 : 0;
+
+                  // Rocking: the board is tilted left, right, left ... within a few seconds
+                  int sign = gaze_x >= 3 ? 1 : (gaze_x <= -3 ? -1 : 0);
+                  if (now - rock_start > 3500) rock_flips = 0;
+                  if (sign != 0 && sign != last_sign) {
+                      if (last_sign != 0) {
+                          if (rock_flips == 0) rock_start = now;
+                          rock_flips++;
+                      }
+                      last_sign = sign;
+                  }
+                  bool ev_rock = rock_flips >= 3 && now - last_rock > 4000;
+
+                  bool ev_poke = delta > 0.35f && now - last_poke > 600 && now - last_dizzy > 1500;
+                  bool ev_move = (delta > 0.15f || tilt_changed) && now - last_move > 200;
+                  bool ev_hold = delta > 0.06f && now - last_hold > 500;
+
+                  int event = 0;
+                  if (ev_dizzy) {
+                      event = 2;
+                      last_dizzy = now;
+                      shake_hits = 0;
+                      swing_count = 0;
+                      spin_count = 0;
+                  } else if (ev_fall) {
+                      event = 4;
+                  } else if (ev_flip) {
+                      event = 3;
+                  } else if (ev_dtap) {
+                      event = 8;
+                  } else if (ev_rock) {
+                      event = 7;
+                      last_rock = now;
+                      rock_flips = 0;
+                  } else if (ev_poke) {
+                      event = 1;
+                      last_poke = now;
+                  } else if (ev_move) {
+                      event = 6;
+                      last_move = now;
+                  } else if (ev_hold) {
+                      event = 5;
+                      last_hold = now;
+                  }
+
+                  if (event != 0 || ((gaze_x != last_gx || gaze_y != last_gy) && now - last_send > 100)) {
+                      ctx->callback(event, gaze_x, gaze_y);
+                      last_gx = gaze_x;
+                      last_gy = gaze_y;
                       last_send = now;
                   }
               }
@@ -1178,20 +1393,25 @@ jobs:
           }
           '''
 
+          import os
+          flip = os.environ.get("FLIP_GAZE", "false").lower() == "true"
+          swap = os.environ.get("SWAP_AXES", "false").lower() == "true"
+          MPU_CC = MPU_CC.replace("@SIGN@", "-1" if flip else "1").replace("@SWAP@", "1" if swap else "0")
+
           write("main/boards/supermini-s3-oled/mpu_motion.h", MPU_H)
           write("main/boards/supermini-s3-oled/mpu_motion.cc", MPU_CC)
 
           # face: public entry point used by the board
           h = read("main/display/oled_display.h")
           h = patch(h, "    virtual void SetStatus(const char* status) override;\n",
-                    "    virtual void SetStatus(const char* status) override;\n    void FaceMotion(int event, int gaze);\n", "h")
+                    "    virtual void SetStatus(const char* status) override;\n    void FaceMotion(int event, int gaze_x, int gaze_y);\n", "h")
           write("main/display/oled_display.h", h)
 
           c = read("main/display/oled_display.cc")
           c = patch(c, "void OledDisplay::SetStatus(const char* status) {\n",
-          """void OledDisplay::FaceMotion(int event, int gaze) {
+          """void OledDisplay::FaceMotion(int event, int gaze_x, int gaze_y) {
               if (face_engine_ != nullptr) {
-                  face_engine_->MotionEvent(event, gaze);
+                  face_engine_->MotionEvent(event, gaze_x, gaze_y);
               }
           }
 
@@ -1208,9 +1428,9 @@ jobs:
           """        InitializeButtons();
                   InitializeTools();
                   // Motion sensor (MPU6050 or clone on its own wires GPIO2 = SDA, GPIO1 = SCL): starts last, after Wi-Fi
-                  MpuMotion::Start(SENSOR_SDA_PIN, SENSOR_SCL_PIN, [this](int event, int gaze) {
+                  MpuMotion::Start(SENSOR_SDA_PIN, SENSOR_SCL_PIN, [this](int event, int gaze_x, int gaze_y) {
                       if (oled_display_ != nullptr) {
-                          oled_display_->FaceMotion(event, gaze);
+                          oled_display_->FaceMotion(event, gaze_x, gaze_y);
                       }
                   });
               }
