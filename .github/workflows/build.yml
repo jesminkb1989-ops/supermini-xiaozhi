@@ -121,7 +121,7 @@ jobs:
 
           class FaceEngine {
           public:
-              void Init(lv_obj_t* parent, int width, int height);
+              void Init(lv_obj_t* parent, int width, int height, lv_color_t ink);
               void SetState(FaceState state);
               void SetEmotion(const char* name);
               void Update();
@@ -232,7 +232,7 @@ jobs:
 
           }  // namespace
 
-          void FaceEngine::Init(lv_obj_t* parent, int width, int height) {
+          void FaceEngine::Init(lv_obj_t* parent, int width, int height, lv_color_t ink) {
               container_ = lv_obj_create(parent);
               lv_obj_set_size(container_, width, height);
               lv_obj_set_pos(container_, 0, 0);
@@ -250,7 +250,7 @@ jobs:
               lv_obj_t* parts[] = {left_eye_, right_eye_, mouth_};
               for (lv_obj_t* p : parts) {
                   lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
-                  lv_obj_set_style_bg_color(p, lv_color_white(), 0);
+                  lv_obj_set_style_bg_color(p, ink, 0);   // same colour as the readable text
                   lv_obj_set_style_border_width(p, 0, 0);
                   lv_obj_set_style_pad_all(p, 0, 0);
               }
@@ -612,7 +612,10 @@ jobs:
               lv_obj_set_style_border_width(content_, 0, 0);
 
               face_engine_ = new FaceEngine();
-              face_engine_->Init(content_, face_w, face_h);
+              // Draw the face in the same colour as the status text. That colour is known to be
+              // readable on this screen, whatever the theme or the screen polarity is.
+              lv_color_t face_ink = lv_obj_get_style_text_color(status_label_, LV_PART_MAIN);
+              face_engine_->Init(content_, face_w, face_h, face_ink);
 
               content_right_ = lv_obj_create(content_);
               lv_obj_set_size(content_right_, face_w, face_h);
