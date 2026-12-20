@@ -12,6 +12,10 @@ on:
         description: "Show an animated face on the OLED"
         type: boolean
         default: true
+      motion_sensor:
+        description: "Use the MPU6050 motion sensor on GPIO1 (SCL) and GPIO2 (SDA); needs the animated face"
+        type: boolean
+        default: true
       source_ref:
         description: "xiaozhi-esp32 branch or tag"
         default: main
@@ -108,6 +112,16 @@ jobs:
           cat > add_face.py <<'PY'
           from pathlib import Path
 
+          FACE_AUDIO_H = r'''#pragma once
+
+          #include <stdint.h>
+
+          // Loudness of the sound that is being played, and when it was last audible
+          extern volatile uint32_t g_face_audio_ms;
+          extern volatile int g_face_audio_peak;
+          void FaceAudioFeed(const int16_t* data, int samples);
+          '''
+
           FACE_H = r'''#pragma once
 
           #include <lvgl.h>
@@ -117,25 +131,45 @@ jobs:
           enum class FaceState { Idle, Listening, Speaking, Busy };
 
           // The order must match the table in face_engine.cc
-          enum class FaceEmotion { Neutral, Happy, Love, Surprised, Sad, Angry, Sleepy, Thinking, Wink };
+          enum class FaceEmotion {
+              Neutral, Happy, Love, Surprised, Sad, Angry, Sleepy, Thinking, Wink,
+              Crying, Cool, Shy, Kiss, Silly, Laugh, Bored
+          };
 
           class FaceEngine {
           public:
-              void Init(lv_obj_t* parent, int width, int height, lv_color_t ink);
+              void Init(lv_obj_t* parent, int width, int height, lv_color_t ink, lv_color_t paper);
               void SetState(FaceState state);
               void SetEmotion(const char* name);
               void Update();
+              void MotionEvent(int event, int gaze);
 
           private:
               // Little things the face does by itself while it rests
-              enum class Action { None, LookLeft, LookRight, Happy, Yawn, Wink, Curious };
+              enum class Action {
+                  None, LookLeft, LookRight, Happy, Yawn, Wink, Curious, Dizzy, Bored, Laugh, Kiss, Love
+              };
+
+              // Last values sent to LVGL, so that unchanged parts are not redrawn
+              struct Geo {
+                  int w = -1, h = -1, r = -1, x = 0, y = 0, lid = -1;
+              };
 
               void WakeUpIfSleeping(uint32_t now);
+              void Place(int idx, lv_obj_t* obj, lv_obj_t* lid, int w, int h, int r, int x, int y,
+                         int lid_pct);
 
               lv_obj_t* container_ = nullptr;
               lv_obj_t* left_eye_ = nullptr;
               lv_obj_t* right_eye_ = nullptr;
               lv_obj_t* mouth_ = nullptr;
+              lv_obj_t* left_lid_ = nullptr;
+              lv_obj_t* right_lid_ = nullptr;
+              lv_obj_t* tear_ = nullptr;
+              lv_obj_t* zzz_ = nullptr;
+
+              Geo geo_[3];
+              int zzz_index_ = -1;
 
               FaceState state_ = FaceState::Idle;
               FaceEmotion emotion_ = FaceEmotion::Neutral;
@@ -148,6 +182,7 @@ jobs:
 
               int move_x_ = 0;
               int move_y_ = 0;
+              int motion_gaze_ = 0;
               int blink_phase_ = 0;
               int double_blink_ = 0;
 
@@ -157,9 +192,10 @@ jobs:
           };
           '''
 
-          # Face engine based on the MIT-licensed work of TechTalkies, extended with emotions,
-          # idle animations, a connecting animation and sizes tuned for a 128x48 area.
+          # Face engine based on the MIT-licensed work of TechTalkies, extended with many emotions,
+          # eyelids, tears, "Zzz", idle animations and a connecting animation for a 128x48 area.
           FACE_CC = r'''#include "face_engine.h"
+          #include "face_audio.h"
           #include <stdlib.h>
           #include <string.h>
 
@@ -177,62 +213,99 @@ jobs:
           static inline int Min(int a, int b) { return a < b ? a : b; }
           static inline int Max(int a, int b) { return a > b ? a : b; }
 
-          // Sizes are chosen so that everything stays inside the 128 x 48 face area:
-          // eyes end above y=35 and the mouth starts below y=36 (the area centre is y=24).
+          enum { F_TEAR = 1, F_BOUNCE = 2, F_LAUGH = 4, F_PULSE = 8 };
+
+          // Sizes are chosen so that everything stays inside the 128 x 48 face area
+          // (the area centre is y=24): eyes end above y=36, the mouth starts at y=36 or lower.
           struct Look {
               int lw, lh, rw, rh;   // left / right eye width and height
               int eye_r;            // eye corner radius
               int eye_dy;           // eye vertical offset from the centre
               int mw, mh, m_dx, m_dy, m_r;  // mouth
+              int lid;              // eyelid: percent of the eye height covered from the top
+              int ex;               // sideways gaze shift
+              int flags;
           };
 
+          // The order must match enum class FaceEmotion
           const Look kLooks[] = {
-              /* Neutral   */ {19, 30, 19, 30, 2, -5, 20, 7, 0, 17, 4},
-              /* Happy     */ {24, 12, 24, 12, 6, -3, 28, 8, 0, 17, 4},
-              /* Love      */ {16, 16, 16, 16, 8, -4, 10, 9, 0, 17, 5},
-              /* Surprised */ {24, 24, 24, 24, 12, -6, 10, 10, 0, 17, 5},
-              /* Sad       */ {14, 22, 14, 22, 4, -2, 14, 3, 0, 18, 2},
-              /* Angry     */ {24, 12, 24, 12, 1, -6, 22, 3, 0, 18, 1},
-              /* Sleepy    */ {22, 5, 22, 5, 2, -3, 8, 3, 0, 17, 2},
-              /* Thinking  */ {16, 22, 19, 30, 2, -5, 8, 5, 10, 17, 3},
-              /* Wink      */ {19, 30, 22, 4, 2, -5, 24, 8, 0, 17, 4},
+              /* Neutral   */ {19, 30, 19, 30, 2, -5, 20, 7, 0, 17, 4, 0, 0, 0},
+              /* Happy     */ {24, 12, 24, 12, 6, -3, 28, 8, 0, 17, 4, 0, 0, 0},
+              /* Love      */ {16, 16, 16, 16, 8, -4, 10, 9, 0, 17, 5, 0, 0, F_PULSE},
+              /* Surprised */ {24, 24, 24, 24, 12, -6, 10, 10, 0, 17, 5, 0, 0, 0},
+              /* Sad       */ {14, 22, 14, 22, 4, -2, 14, 3, 0, 18, 2, 0, 0, 0},
+              /* Angry     */ {24, 12, 24, 12, 1, -6, 22, 3, 0, 18, 1, 0, 0, 0},
+              /* Sleepy    */ {22, 5, 22, 5, 2, -3, 8, 3, 0, 17, 2, 0, 0, 0},
+              /* Thinking  */ {16, 22, 19, 30, 2, -5, 8, 5, 10, 17, 3, 0, 0, 0},
+              /* Wink      */ {19, 30, 22, 4, 2, -5, 24, 8, 0, 17, 4, 0, 0, 0},
+              /* Crying    */ {14, 22, 14, 22, 4, -2, 14, 4, 0, 18, 2, 0, 0, F_TEAR},
+              /* Cool      */ {19, 26, 19, 26, 3, -4, 18, 6, 6, 17, 3, 45, 0, 0},
+              /* Shy       */ {16, 22, 16, 22, 3, -3, 8, 3, -4, 18, 2, 20, -7, 0},
+              /* Kiss      */ {24, 12, 24, 12, 6, -3, 7, 7, 0, 17, 3, 0, 0, 0},
+              /* Silly     */ {12, 12, 22, 26, 6, -4, 26, 8, 0, 17, 4, 0, 0, 0},
+              /* Laugh     */ {24, 10, 24, 10, 5, -3, 24, 10, 0, 17, 5, 0, 0, F_BOUNCE | F_LAUGH},
+              /* Bored     */ {19, 28, 19, 28, 3, -4, 12, 3, 0, 18, 2, 50, 0, 0},
           };
 
           // Yawn: squinting eyes and a tall round mouth
-          const Look kYawn = {22, 8, 22, 8, 3, -3, 12, 10, 0, 17, 5};
+          const Look kYawn = {22, 8, 22, 8, 3, -3, 12, 10, 0, 17, 5, 0, 0, 0};
+          // Dizzy: round eyes that circle around, wobbly mouth
+          const Look kDizzy = {19, 24, 19, 24, 10, -5, 14, 5, 0, 18, 3, 0, 0, 0};
 
-          void PlaceEye(lv_obj_t* eye, int w, int h, int r, int x, int y) {
-              lv_obj_set_size(eye, Max(w, 1), Max(h, 1));
-              lv_obj_set_style_radius(eye, r, 0);
-              lv_obj_align(eye, LV_ALIGN_CENTER, x, y);
-          }
+          const int kDizzyX[8] = {6, 4, 0, -4, -6, -4, 0, 4};
+          const int kDizzyY[8] = {0, 2, 2, 2, 0, -2, -2, -2};
+          const char* const kZ[3] = {"z", "zZ", "zZz"};
 
-          void PlaceMouth(lv_obj_t* mouth, int w, int h, int r, int x, int y) {
-              lv_obj_set_size(mouth, Max(w, 1), Max(h, 1));
-              lv_obj_set_style_radius(mouth, r, 0);
-              lv_obj_align(mouth, LV_ALIGN_CENTER, x, y);
+          void Show(lv_obj_t* o, bool on) {
+              bool hidden = lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN);
+              if (on && hidden) {
+                  lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+              } else if (!on && !hidden) {
+                  lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+              }
           }
 
           #define IS(x) (strcmp(name, x) == 0)
 
           FaceEmotion MapEmotion(const char* name) {
               if (name == nullptr) return FaceEmotion::Neutral;
-              if (IS("happy") || IS("laughing") || IS("funny") || IS("relaxed") || IS("delicious") ||
-                  IS("confident") || IS("cool") || IS("silly"))
-                  return FaceEmotion::Happy;
-              if (IS("loving") || IS("kissy")) return FaceEmotion::Love;
+              if (IS("happy") || IS("relaxed") || IS("delicious")) return FaceEmotion::Happy;
+              if (IS("laughing") || IS("funny")) return FaceEmotion::Laugh;
+              if (IS("loving")) return FaceEmotion::Love;
+              if (IS("kissy")) return FaceEmotion::Kiss;
               if (IS("surprised") || IS("shocked")) return FaceEmotion::Surprised;
-              if (IS("sad") || IS("crying") || IS("embarrassed")) return FaceEmotion::Sad;
+              if (IS("sad")) return FaceEmotion::Sad;
+              if (IS("crying")) return FaceEmotion::Crying;
+              if (IS("embarrassed")) return FaceEmotion::Shy;
               if (IS("angry")) return FaceEmotion::Angry;
               if (IS("sleepy")) return FaceEmotion::Sleepy;
               if (IS("thinking") || IS("confused")) return FaceEmotion::Thinking;
               if (IS("winking")) return FaceEmotion::Wink;
+              if (IS("cool") || IS("confident")) return FaceEmotion::Cool;
+              if (IS("silly")) return FaceEmotion::Silly;
               return FaceEmotion::Neutral;
           }
 
           }  // namespace
 
-          void FaceEngine::Init(lv_obj_t* parent, int width, int height, lv_color_t ink) {
+          // Called with every block of sound that goes to the speaker (from the audio task)
+          volatile uint32_t g_face_audio_ms = 0;
+          volatile int g_face_audio_peak = 0;
+
+          void FaceAudioFeed(const int16_t* data, int samples) {
+              int peak = 0;
+              for (int i = 0; i < samples; i += 4) {
+                  int v = data[i] < 0 ? -data[i] : data[i];
+                  if (v > peak) peak = v;
+              }
+              g_face_audio_peak = peak;
+              if (peak > 400) {
+                  g_face_audio_ms = lv_tick_get();
+              }
+          }
+
+          void FaceEngine::Init(lv_obj_t* parent, int width, int height, lv_color_t ink,
+                                lv_color_t paper) {
               container_ = lv_obj_create(parent);
               lv_obj_set_size(container_, width, height);
               lv_obj_set_pos(container_, 0, 0);
@@ -246,14 +319,35 @@ jobs:
               left_eye_ = lv_obj_create(container_);
               right_eye_ = lv_obj_create(container_);
               mouth_ = lv_obj_create(container_);
+              left_lid_ = lv_obj_create(container_);    // eyelids are drawn above the eyes
+              right_lid_ = lv_obj_create(container_);
+              tear_ = lv_obj_create(container_);
 
-              lv_obj_t* parts[] = {left_eye_, right_eye_, mouth_};
-              for (lv_obj_t* p : parts) {
+              lv_obj_t* ink_parts[] = {left_eye_, right_eye_, mouth_, tear_};
+              for (lv_obj_t* p : ink_parts) {
                   lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
                   lv_obj_set_style_bg_color(p, ink, 0);   // same colour as the readable text
                   lv_obj_set_style_border_width(p, 0, 0);
                   lv_obj_set_style_pad_all(p, 0, 0);
               }
+              lv_obj_t* paper_parts[] = {left_lid_, right_lid_};
+              for (lv_obj_t* p : paper_parts) {
+                  lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+                  lv_obj_set_style_bg_color(p, paper, 0);
+                  lv_obj_set_style_border_width(p, 0, 0);
+                  lv_obj_set_style_pad_all(p, 0, 0);
+                  lv_obj_set_style_radius(p, 0, 0);
+                  lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN);
+              }
+
+              lv_obj_set_size(tear_, 4, 6);
+              lv_obj_set_style_radius(tear_, 2, 0);
+              lv_obj_add_flag(tear_, LV_OBJ_FLAG_HIDDEN);
+
+              zzz_ = lv_label_create(container_);
+              lv_label_set_text(zzz_, "z");
+              lv_obj_set_pos(zzz_, 104, 0);
+              lv_obj_add_flag(zzz_, LV_OBJ_FLAG_HIDDEN);
 
               uint32_t now = lv_tick_get();
               last_activity_ = now;
@@ -296,6 +390,38 @@ jobs:
               WakeUpIfSleeping(now);
               emotion_ = MapEmotion(name);
               last_activity_ = now;
+          }
+
+          // Moves one eye or the mouth, and its eyelid. Skips the work if nothing changed.
+          void FaceEngine::Place(int idx, lv_obj_t* obj, lv_obj_t* lid, int w, int h, int r, int x,
+                                 int y, int lid_pct) {
+              w = Max(w, 1);
+              h = Max(h, 1);
+              Geo& g = geo_[idx];
+              if (g.w == w && g.h == h && g.r == r && g.x == x && g.y == y && g.lid == lid_pct) {
+                  return;
+              }
+              g.w = w;
+              g.h = h;
+              g.r = r;
+              g.x = x;
+              g.y = y;
+              g.lid = lid_pct;
+
+              lv_obj_set_size(obj, w, h);
+              lv_obj_set_style_radius(obj, r, 0);
+              lv_obj_align(obj, LV_ALIGN_CENTER, x, y);
+
+              if (lid != nullptr) {
+                  int lh = h * lid_pct / 100;
+                  if (lh > 0) {
+                      lv_obj_set_size(lid, w + 2, lh + 1);
+                      lv_obj_align(lid, LV_ALIGN_CENTER, x, y - h / 2 - 1 + (lh + 1) / 2);
+                      Show(lid, true);
+                  } else {
+                      Show(lid, false);
+                  }
+              }
           }
 
           void FaceEngine::Update() {
@@ -344,37 +470,43 @@ jobs:
               bool resting = (state_ == FaceState::Idle && emo == FaceEmotion::Neutral);
               bool sleepy = resting && (now - last_activity_ > SLEEP_AFTER_MS);
 
-              // Small actions while resting: look around, smile, wink, yawn
+              // Small actions while resting: look around, smile, wink, yawn, get dizzy, laugh ...
               if (resting && !sleepy) {
                   if (action_ != Action::None && now >= action_until_) {
                       action_ = Action::None;
                       next_action_at_ = now + 3000 + (rand() % 5000);
                   }
                   if (action_ == Action::None && now >= next_action_at_) {
-                      switch (rand() % 6) {
-                          case 0:
-                              action_ = Action::LookLeft;
+                      // The six classic actions come most often, the newer ones now and then
+                      action_ = (rand() % 4 != 0) ? static_cast<Action>(1 + rand() % 6)
+                                                  : static_cast<Action>(7 + rand() % 5);
+                      switch (action_) {
+                          case Action::LookLeft:
+                          case Action::LookRight:
+                          case Action::Kiss:
                               action_until_ = now + 900;
                               break;
-                          case 1:
-                              action_ = Action::LookRight;
-                              action_until_ = now + 900;
-                              break;
-                          case 2:
-                              action_ = Action::Happy;
+                          case Action::Happy:
                               action_until_ = now + 1200;
                               break;
-                          case 3:
-                              action_ = Action::Yawn;
+                          case Action::Yawn:
                               action_until_ = now + 1400;
                               break;
-                          case 4:
-                              action_ = Action::Wink;
+                          case Action::Wink:
                               action_until_ = now + 700;
                               break;
-                          default:
-                              action_ = Action::Curious;
+                          case Action::Curious:
                               action_until_ = now + 800;
+                              break;
+                          case Action::Dizzy:
+                              action_until_ = now + 1800;
+                              break;
+                          case Action::Bored:
+                          case Action::Love:
+                              action_until_ = now + 1500;
+                              break;
+                          default:
+                              action_until_ = now + 1300;
                               break;
                       }
                   }
@@ -385,6 +517,7 @@ jobs:
 
               const Look* look = &kLooks[static_cast<int>(emo)];
               int ax = 0;   // extra sideways look
+              bool dizzy = false;
               switch (action_) {
                   case Action::LookLeft:
                       ax = -8;
@@ -404,6 +537,22 @@ jobs:
                   case Action::Curious:
                       look = &kLooks[static_cast<int>(FaceEmotion::Surprised)];
                       break;
+                  case Action::Dizzy:
+                      look = &kDizzy;
+                      dizzy = true;
+                      break;
+                  case Action::Bored:
+                      look = &kLooks[static_cast<int>(FaceEmotion::Bored)];
+                      break;
+                  case Action::Laugh:
+                      look = &kLooks[static_cast<int>(FaceEmotion::Laugh)];
+                      break;
+                  case Action::Kiss:
+                      look = &kLooks[static_cast<int>(FaceEmotion::Kiss)];
+                      break;
+                  case Action::Love:
+                      look = &kLooks[static_cast<int>(FaceEmotion::Love)];
+                      break;
                   default:
                       break;
               }
@@ -412,13 +561,36 @@ jobs:
               }
               const Look& l = *look;
 
+              int bounce = (l.flags & F_BOUNCE) ? -static_cast<int>((now / 120) % 2) * 2 : 0;
+              int pulse = (l.flags & F_PULSE) ? static_cast<int>((now / 400) % 2) * 2 : 0;
+              int mouth_h = l.mh;
+              if (l.flags & F_LAUGH) {
+                  mouth_h = 6 + static_cast<int>((now / 150) % 2) * 4;   // laughing mouth: 6 <-> 10
+              }
+
+              bool want_tear = false;
+              bool want_zzz = false;
+              int tear_x = -EYE_X;
+
               switch (state_) {
                   case FaceState::Idle: {
-                      int jx = (action_ == Action::None ? move_x_ : 0) + ax;
-                      int jy = (action_ == Action::None ? move_y_ : 0);
-                      PlaceEye(left_eye_, l.lw, Min(l.lh, cap), l.eye_r, -EYE_X + jx, l.eye_dy + jy);
-                      PlaceEye(right_eye_, l.rw, Min(l.rh, cap), l.eye_r, EYE_X + jx, l.eye_dy + jy);
-                      PlaceMouth(mouth_, l.mw, l.mh, l.m_r, l.m_dx + jx / 2, l.m_dy + jy);
+                      int jx = (action_ == Action::None ? move_x_ + motion_gaze_ : 0) + ax + l.ex;
+                      int jy = (action_ == Action::None ? move_y_ : 0) + bounce;
+                      int mw = l.mw;
+                      if (dizzy) {
+                          int k = static_cast<int>((now / 120) % 8);
+                          jx += kDizzyX[k];
+                          jy += kDizzyY[k];
+                          mw = ((now / 200) % 2) ? 18 : 10;
+                      }
+                      Place(0, left_eye_, left_lid_, l.lw + pulse, Min(l.lh + pulse, cap), l.eye_r,
+                            -EYE_X + jx, l.eye_dy + jy, l.lid);
+                      Place(1, right_eye_, right_lid_, l.rw + pulse, Min(l.rh + pulse, cap), l.eye_r,
+                            EYE_X + jx, l.eye_dy + jy, l.lid);
+                      Place(2, mouth_, nullptr, mw, mouth_h, l.m_r, l.m_dx + jx / 2, l.m_dy + bounce, 0);
+                      want_tear = (l.flags & F_TEAR) != 0;
+                      tear_x = -EYE_X + jx;
+                      want_zzz = sleepy;
                       break;
                   }
 
@@ -427,47 +599,91 @@ jobs:
                       int t = static_cast<int>(now % 1600);
                       int tri = t < 800 ? t : 1600 - t;       // 0..800..0
                       int sx = (tri - 400) * 8 / 400;         // -8..8
-                      PlaceEye(left_eye_, 19, Min(26, cap), 2, -EYE_X + sx, -4);
-                      PlaceEye(right_eye_, 19, Min(26, cap), 2, EYE_X + sx, -4);
-                      PlaceMouth(mouth_, 8 + static_cast<int>((now / 300) % 3) * 4, 4, 2, sx / 2, 17);
+                      Place(0, left_eye_, left_lid_, 19, Min(26, cap), 2, -EYE_X + sx, -4, 0);
+                      Place(1, right_eye_, right_lid_, 19, Min(26, cap), 2, EYE_X + sx, -4, 0);
+                      Place(2, mouth_, nullptr, 8 + static_cast<int>((now / 300) % 3) * 4, 4, 2, sx / 2,
+                            17, 0);
                       break;
                   }
 
                   case FaceState::Listening: {
                       // Attentive look: slightly uneven eyes that gently "breathe", tiny mouth
                       int wob = static_cast<int>((now / 300) % 2);
-                      PlaceEye(left_eye_, 18, Min(28 - wob, cap), 2, -EYE_X_TALK, -4);
-                      PlaceEye(right_eye_, 19, Min(30 - wob, cap), 2, EYE_X_TALK, -4);
-                      PlaceMouth(mouth_, 10, 2, 2, -4, 17);
+                      Place(0, left_eye_, left_lid_, 18, Min(28 - wob, cap), 2, -EYE_X_TALK, -4, 0);
+                      Place(1, right_eye_, right_lid_, 19, Min(30 - wob, cap), 2, EYE_X_TALK, -4, 0);
+                      Place(2, mouth_, nullptr, 10, 2, 2, -4, 17, 0);
                       break;
                   }
 
                   case FaceState::Speaking: {
-                      int bob = static_cast<int>((now / 200) % 2);   // eyes bounce up by one pixel
-                      PlaceEye(left_eye_, l.lw, Min(l.lh, cap), l.eye_r, -EYE_X_TALK, l.eye_dy - bob);
-                      PlaceEye(right_eye_, l.rw, Min(l.rh, cap), l.eye_r, EYE_X_TALK, l.eye_dy - bob);
+                      // Lip-sync: the mouth only moves while sound really comes out of the speaker
+                      bool talking = (g_face_audio_ms != 0) && (now - g_face_audio_ms < 160);
+                      int bob = talking ? static_cast<int>((now / 200) % 2) : 0;   // eyes bounce while talking
+                      int dy = l.eye_dy - bob + bounce;
+                      Place(0, left_eye_, left_lid_, l.lw + pulse, Min(l.lh + pulse, cap), l.eye_r,
+                            -EYE_X_TALK + l.ex, dy, l.lid);
+                      Place(1, right_eye_, right_lid_, l.rw + pulse, Min(l.rh + pulse, cap), l.eye_r,
+                            EYE_X_TALK + l.ex, dy, l.lid);
 
-                      if (now - speak_last_update_ > static_cast<uint32_t>(90 + (rand() % 60))) {
-                          speak_last_update_ = now;
-                          int r = rand() % 100;
-                          if (r < 20)
-                              speak_mouth_target_ = 2;
-                          else if (r < 50)
-                              speak_mouth_target_ = 6;
-                          else if (r < 80)
-                              speak_mouth_target_ = 8;
-                          else
-                              speak_mouth_target_ = 10;
+                      int target = 2;   // closed mouth in the pauses
+                      if (talking) {
+                          target = 4 + Min(6, g_face_audio_peak / 1500);   // 4..10, follows the loudness
                       }
-                      if (speak_mouth_current_ < speak_mouth_target_)
-                          speak_mouth_current_ += 2;
-                      else if (speak_mouth_current_ > speak_mouth_target_)
-                          speak_mouth_current_ -= 2;
+                      if (speak_mouth_current_ < target)
+                          speak_mouth_current_ = Min(speak_mouth_current_ + 3, target);
+                      else if (speak_mouth_current_ > target)
+                          speak_mouth_current_ = Max(speak_mouth_current_ - 3, target);
 
-                      PlaceMouth(mouth_, Min(Max(l.mw, 15), 28), speak_mouth_current_, 8, 0, 17);
+                      Place(2, mouth_, nullptr, Min(Max(l.mw, 15), 28), speak_mouth_current_, 8, 0,
+                            17 + bounce, 0);
+                      want_tear = (l.flags & F_TEAR) != 0;
+                      tear_x = -EYE_X_TALK + l.ex;
                       break;
                   }
               }
+
+              // Tear: slides down from under the left eye
+              if (want_tear) {
+                  int ty = 12 + static_cast<int>((now / 150) % 9);   // 12..20 below the centre line
+                  lv_obj_align(tear_, LV_ALIGN_CENTER, tear_x, ty);
+              }
+              Show(tear_, want_tear);
+
+              // "Zzz" while sleeping
+              if (want_zzz) {
+                  int zi = static_cast<int>((now / 600) % 3);
+                  if (zi != zzz_index_) {
+                      zzz_index_ = zi;
+                      lv_label_set_text(zzz_, kZ[zi]);
+                  }
+              }
+              Show(zzz_, want_zzz);
+          }
+
+          // Events from the motion sensor: 1 picked up / nudged, 2 shaken, 3 upside down, 4 free fall
+          void FaceEngine::MotionEvent(int event, int gaze) {
+              motion_gaze_ = Max(-8, Min(8, gaze));
+              if (event == 0) {
+                  return;
+              }
+              uint32_t now = lv_tick_get();
+              WakeUpIfSleeping(now);        // the eyes open slowly if the face was asleep
+              last_activity_ = now;
+              if (state_ != FaceState::Idle || emotion_ != FaceEmotion::Neutral) {
+                  return;                   // never interrupt a conversation
+              }
+              switch (event) {
+                  case 2:
+                  case 3:
+                      action_ = Action::Dizzy;
+                      action_until_ = now + (event == 2 ? 2500 : 1500);
+                      break;
+                  default:
+                      action_ = Action::Curious;
+                      action_until_ = now + (event == 4 ? 1200 : 900);
+                      break;
+              }
+              next_action_at_ = action_until_ + 3000;
           }
           '''
 
@@ -484,6 +700,14 @@ jobs:
           # 1) face engine sources
           write("main/display/face_engine.h", FACE_H)
           write("main/display/face_engine.cc", FACE_CC)
+          write("main/display/face_audio.h", FACE_AUDIO_H)
+
+          # lip-sync: the speaker path tells the face how loud the sound is
+          nac = read("main/audio/codecs/no_audio_codec.cc")
+          nac = patch(nac, '#include "no_audio_codec.h"\n', '#include "no_audio_codec.h"\n#include "../../display/face_audio.h"\n', "nac include")
+          nac = patch(nac, "int NoAudioCodec::Write(const int16_t* data, int samples) {\n",
+                      "int NoAudioCodec::Write(const int16_t* data, int samples) {\n    FaceAudioFeed(data, samples);   // lets the face move its mouth in time with the sound\n", "nac write")
+          write("main/audio/codecs/no_audio_codec.cc", nac)
 
           # 2) CMake source list
           cm = read("main/CMakeLists.txt")
@@ -615,7 +839,8 @@ jobs:
               // Draw the face in the same colour as the status text. That colour is known to be
               // readable on this screen, whatever the theme or the screen polarity is.
               lv_color_t face_ink = lv_obj_get_style_text_color(status_label_, LV_PART_MAIN);
-              face_engine_->Init(content_, face_w, face_h, face_ink);
+              lv_color_t face_paper = lv_obj_get_style_bg_color(container_, LV_PART_MAIN);
+              face_engine_->Init(content_, face_w, face_h, face_ink, face_paper);
 
               content_right_ = lv_obj_create(content_);
               lv_obj_set_size(content_right_, face_w, face_h);
@@ -712,6 +937,295 @@ jobs:
           print("Speed patches added")
           PY
           python3 add_speed.py
+
+      - name: Add motion sensor
+        if: ${{ inputs.animated_face && inputs.motion_sensor }}
+        shell: bash
+        run: |
+          cat > add_motion.py <<'PY'
+          from pathlib import Path
+
+          def read(p): return Path(p).read_text(encoding="utf-8")
+          def write(p, s): Path(p).write_text(s, encoding="utf-8")
+          def patch(text, old, new, label):
+              assert text.count(old) == 1, f"upstream changed ({label}): found {text.count(old)}"
+              return text.replace(old, new, 1)
+
+          MPU_H = r'''#pragma once
+
+          #include <driver/i2c_master.h>
+          #include <functional>
+
+          // Raw driver for MPU6050 and its clones (no library, no WHO_AM_I check).
+          // The sensor has its own two wires (GPIO1 = SCL, GPIO2 = SDA) and is started last, after Wi-Fi.
+          class MpuMotion {
+          public:
+              // event: 0 = none, 1 = picked up / nudged (wake up), 2 = shaken,
+              //        3 = turned upside down, 4 = free fall
+              // gaze: -8..8, which way the face should look when the board is tilted
+              using Callback = std::function<void(int event, int gaze)>;
+              static void Start(int sda_pin, int scl_pin, Callback callback);
+          };
+          '''
+
+          MPU_CC = r'''#include "mpu_motion.h"
+
+          #include <esp_log.h>
+          #include <esp_netif.h>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+          #include <math.h>
+          #include <stdlib.h>
+
+          #define TAG "MpuMotion"
+
+          // Set to -1 if the eyes look the wrong way when you tilt the board
+          #define MPU_GAZE_SIGN 1
+
+          namespace {
+
+          struct Ctx {
+              int sda;
+              int scl;
+              MpuMotion::Callback callback;
+          };
+
+          bool WifiHasIp() {
+              esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+              if (netif == nullptr) return false;
+              esp_netif_ip_info_t ip = {};
+              return esp_netif_get_ip_info(netif, &ip) == ESP_OK && ip.ip.addr != 0;
+          }
+
+          bool WriteReg(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t value) {
+              uint8_t buf[2] = {reg, value};
+              return i2c_master_transmit(dev, buf, 2, 100) == ESP_OK;
+          }
+
+          bool ReadRegs(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t* out, size_t len) {
+              return i2c_master_transmit_receive(dev, &reg, 1, out, len, 100) == ESP_OK;
+          }
+
+          bool ReadAccel(i2c_master_dev_handle_t dev, float* x, float* y, float* z) {
+              uint8_t raw[6];
+              if (!ReadRegs(dev, 0x3B, raw, 6)) return false;
+              *x = static_cast<int16_t>((raw[0] << 8) | raw[1]);
+              *y = static_cast<int16_t>((raw[2] << 8) | raw[3]);
+              *z = static_cast<int16_t>((raw[4] << 8) | raw[5]);
+              return true;
+          }
+
+          void MotionTask(void* arg) {
+              Ctx* ctx = static_cast<Ctx*>(arg);
+
+              // The sensor is the last thing to power up: wait for Wi-Fi (at most 40 s), then pause
+              for (int i = 0; i < 400 && !WifiHasIp(); i++) {
+                  vTaskDelay(pdMS_TO_TICKS(100));
+              }
+              vTaskDelay(pdMS_TO_TICKS(1500));
+
+              // A separate I2C bus just for the sensor, so the OLED wires stay untouched
+              i2c_master_bus_config_t bus_cfg = {};
+              bus_cfg.i2c_port = static_cast<i2c_port_t>(1);
+              bus_cfg.sda_io_num = static_cast<gpio_num_t>(ctx->sda);
+              bus_cfg.scl_io_num = static_cast<gpio_num_t>(ctx->scl);
+              bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+              bus_cfg.glitch_ignore_cnt = 7;
+              bus_cfg.flags.enable_internal_pullup = 1;
+              i2c_master_bus_handle_t bus = nullptr;
+              if (i2c_new_master_bus(&bus_cfg, &bus) != ESP_OK) {
+                  ESP_LOGW(TAG, "Could not start the sensor I2C bus, motion features are off");
+                  delete ctx;
+                  vTaskDelete(nullptr);
+                  return;
+              }
+
+              i2c_master_dev_handle_t dev = nullptr;
+              const uint8_t addrs[2] = {0x68, 0x69};
+              for (int k = 0; k < 2 && dev == nullptr; k++) {
+                  i2c_device_config_t cfg = {};
+                  cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+                  cfg.device_address = addrs[k];
+                  cfg.scl_speed_hz = 100000;
+                  i2c_master_dev_handle_t d = nullptr;
+                  if (i2c_master_bus_add_device(bus, &cfg, &d) != ESP_OK) continue;
+                  uint8_t who = 0;
+                  if (ReadRegs(d, 0x75, &who, 1)) {
+                      ESP_LOGI(TAG, "Motion sensor found at 0x%02x (WHO_AM_I 0x%02x)", addrs[k], who);
+                      dev = d;
+                  } else {
+                      i2c_master_bus_rm_device(d);
+                  }
+              }
+              if (dev == nullptr) {
+                  ESP_LOGW(TAG, "No motion sensor found (SDA GPIO%d, SCL GPIO%d), motion features are off", ctx->sda, ctx->scl);
+                  i2c_del_master_bus(bus);
+                  delete ctx;
+                  vTaskDelete(nullptr);
+                  return;
+              }
+
+              WriteReg(dev, 0x6B, 0x00);   // wake up from sleep
+              vTaskDelay(pdMS_TO_TICKS(100));
+              WriteReg(dev, 0x1A, 0x03);   // low-pass filter
+              WriteReg(dev, 0x1C, 0x08);   // about +-4 g (clones may ignore it, so 1 g is measured below)
+              vTaskDelay(pdMS_TO_TICKS(50));
+
+              // Measure what "1 g" looks like in raw numbers while the board rests
+              float one_g = 0;
+              int samples = 0;
+              for (int i = 0; i < 25; i++) {
+                  float x, y, z;
+                  if (ReadAccel(dev, &x, &y, &z)) {
+                      one_g += sqrtf(x * x + y * y + z * z);
+                      samples++;
+                  }
+                  vTaskDelay(pdMS_TO_TICKS(40));
+              }
+              one_g = samples > 0 ? one_g / samples : 0;
+              if (one_g < 500) one_g = 8192;
+              ESP_LOGI(TAG, "1 g = %.0f raw units", one_g);
+
+              float px = 0, py = 0, pz = 0;
+              bool first = true;
+              uint32_t last_poke = 0, last_shake = 0, last_fall = 0, last_send = 0, shake_start = 0;
+              int shake_hits = 0, flip_count = 0, fall_count = 0, last_gaze = 0;
+              bool flipped = false;
+
+              for (;;) {
+                  vTaskDelay(pdMS_TO_TICKS(40));
+                  uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+
+                  float rx, ry, rz;
+                  if (!ReadAccel(dev, &rx, &ry, &rz)) continue;
+                  float gx = rx / one_g, gy = ry / one_g, gz = rz / one_g;
+                  if (first) {
+                      px = gx;
+                      py = gy;
+                      pz = gz;
+                      first = false;
+                  }
+                  float dx = gx - px, dy = gy - py, dz = gz - pz;
+                  float delta = sqrtf(dx * dx + dy * dy + dz * dz);   // how hard it moved
+                  float mag = sqrtf(gx * gx + gy * gy + gz * gz);
+                  px = gx;
+                  py = gy;
+                  pz = gz;
+
+                  int event = 0;
+
+                  // Shake: several strong jolts within one second
+                  if (delta > 1.0f) {
+                      if (now - shake_start > 1000) {
+                          shake_start = now;
+                          shake_hits = 0;
+                      }
+                      shake_hits++;
+                  }
+                  if (shake_hits >= 3 && now - last_shake > 3000) {
+                      event = 2;
+                      last_shake = now;
+                      shake_hits = 0;
+                  } else if (delta > 0.35f && now - last_poke > 600 && now - last_shake > 1500) {
+                      event = 1;   // picked up or nudged: wake up
+                      last_poke = now;
+                  }
+
+                  // Upside down for more than half a second
+                  if (gz < -0.7f) {
+                      if (flip_count < 15) flip_count++;
+                      if (flip_count == 15 && !flipped) {
+                          flipped = true;
+                          event = 3;
+                      }
+                  } else {
+                      flip_count = 0;
+                      flipped = false;
+                  }
+
+                  // Free fall
+                  if (mag < 0.25f) {
+                      if (++fall_count == 3 && now - last_fall > 3000) {
+                          event = 4;
+                          last_fall = now;
+                      }
+                  } else {
+                      fall_count = 0;
+                  }
+
+                  // The face looks the way the board is tilted
+                  int gaze = static_cast<int>(gx * 12.0f) * MPU_GAZE_SIGN;
+                  if (gaze > 8) gaze = 8;
+                  if (gaze < -8) gaze = -8;
+                  if (event == 0 && abs(gaze - last_gaze) >= 4 && now - last_poke > 600) {
+                      event = 1;   // tilting also wakes the face up
+                      last_poke = now;
+                  }
+
+                  if (event != 0 || (gaze != last_gaze && now - last_send > 120)) {
+                      ctx->callback(event, gaze);
+                      last_gaze = gaze;
+                      last_send = now;
+                  }
+              }
+          }
+
+          }  // namespace
+
+          void MpuMotion::Start(int sda_pin, int scl_pin, Callback callback) {
+              Ctx* ctx = new Ctx{sda_pin, scl_pin, callback};
+              xTaskCreate(MotionTask, "mpu_motion", 4096, ctx, 2, nullptr);
+          }
+          '''
+
+          write("main/boards/supermini-s3-oled/mpu_motion.h", MPU_H)
+          write("main/boards/supermini-s3-oled/mpu_motion.cc", MPU_CC)
+
+          # face: public entry point used by the board
+          h = read("main/display/oled_display.h")
+          h = patch(h, "    virtual void SetStatus(const char* status) override;\n",
+                    "    virtual void SetStatus(const char* status) override;\n    void FaceMotion(int event, int gaze);\n", "h")
+          write("main/display/oled_display.h", h)
+
+          c = read("main/display/oled_display.cc")
+          c = patch(c, "void OledDisplay::SetStatus(const char* status) {\n",
+          """void OledDisplay::FaceMotion(int event, int gaze) {
+              if (face_engine_ != nullptr) {
+                  face_engine_->MotionEvent(event, gaze);
+              }
+          }
+
+          void OledDisplay::SetStatus(const char* status) {
+          """, "cc")
+          write("main/display/oled_display.cc", c)
+
+          # board: start the sensor after everything else is set up
+          b = read("main/boards/supermini-s3-oled/supermini_board.cc")
+          b = patch(b, '#include "display/oled_display.h"\n', '#include "display/oled_display.h"\n#include "mpu_motion.h"\n', "inc")
+          b = patch(b, "    Display* display_ = nullptr;\n", "    Display* display_ = nullptr;\n    OledDisplay* oled_display_ = nullptr;\n", "member")
+          b = patch(b, "        display_ = new OledDisplay(", "        display_ = oled_display_ = new OledDisplay(", "assign")
+          b = patch(b, "        InitializeButtons();\n        InitializeTools();\n    }\n",
+          """        InitializeButtons();
+                  InitializeTools();
+                  // Motion sensor (MPU6050 or clone on its own wires GPIO2 = SDA, GPIO1 = SCL): starts last, after Wi-Fi
+                  MpuMotion::Start(SENSOR_SDA_PIN, SENSOR_SCL_PIN, [this](int event, int gaze) {
+                      if (oled_display_ != nullptr) {
+                          oled_display_->FaceMotion(event, gaze);
+                      }
+                  });
+              }
+          """, "ctor")
+          write("main/boards/supermini-s3-oled/supermini_board.cc", b)
+
+          # GPIO1 and GPIO2 now belong to the sensor, so the two volume buttons are switched off
+          # (volume still works by voice: "turn the volume up")
+          cfg = read("main/boards/supermini-s3-oled/config.h")
+          cfg = patch(cfg, "#define VOLUME_UP_BUTTON_GPIO   GPIO_NUM_1\n", "#define VOLUME_UP_BUTTON_GPIO   GPIO_NUM_NC\n", "vol up")
+          cfg = patch(cfg, "#define VOLUME_DOWN_BUTTON_GPIO GPIO_NUM_2\n", "#define VOLUME_DOWN_BUTTON_GPIO GPIO_NUM_NC\n#define SENSOR_SDA_PIN          2\n#define SENSOR_SCL_PIN          1\n", "vol down")
+          write("main/boards/supermini-s3-oled/config.h", cfg)
+          print("Motion sensor added")
+          PY
+          python3 add_motion.py
 
       - name: Build firmware
         shell: bash
