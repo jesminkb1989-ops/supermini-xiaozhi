@@ -1005,7 +1005,6 @@ jobs:
           #    "Xiaozhi-XXXX" hotspot (config mode) and it never tried again: that is the
           #    "sometimes it does not connect at all" problem.
           w = read("main/boards/common/wifi_board.cc")
-          w = patch(w, "#include <esp_mac.h>\n", "#include <esp_mac.h>\n#include <esp_wifi.h>\n", "wifi include")
           w = patch(w, "static constexpr int CONNECT_TIMEOUT_SEC = 60;\n",
           """static constexpr int CONNECT_TIMEOUT_SEC = 25;
           // After this many failed attempts in a row the config hotspot is started (as before)
@@ -1014,11 +1013,6 @@ jobs:
           """, "timeout const")
           w = patch(w, "            // Stop timeout timer\n            esp_timer_stop(connect_timer_);\n",
                     "            // Stop timeout timer\n            esp_timer_stop(connect_timer_);\n            s_connect_attempts = 0;\n", "reset attempts")
-          w = patch(w, '            ESP_LOGI(TAG, "WiFi connecting to %s", data.c_str());\n            break;',
-          """            ESP_LOGI(TAG, "WiFi connecting to %s", data.c_str());
-                      // 20 MHz channels are much more reliable with phone hotspots and weak antennas
-                      esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
-                      break;""", "ht20")
           w = patch(w, '            ESP_LOGW(TAG, "WiFi disconnected");\n            break;',
           """            ESP_LOGW(TAG, "WiFi disconnected");
                       if (!in_config_mode_) {
